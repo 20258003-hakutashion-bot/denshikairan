@@ -153,7 +153,7 @@ async function view(slug, env) {
   <div class="c notice" id="nameBox">
     <div id="nameEdit">
       <div class="t">はじめに「お名前」を入れてください</div>
-      <div class="d">回覧の「見ました」ボタンを押すときに使います。</div>
+      <div class="d">回覧板の「見ました」ボタンを押すときに使います。</div>
       <input id="uname" maxlength="20" placeholder="例: 佐藤 一郎">
       <button type="button" id="saveName">名前を保存する</button>
     </div>
@@ -162,7 +162,7 @@ async function view(slug, env) {
     </div>
   </div>
   <div class="c" id="pushBox" style="display:none">
-    <div class="t">新しい回覧のお知らせ（通知）</div>
+    <div class="t">新しい回覧板のお知らせ（通知）</div>
     <div id="pushDesc" class="d">回覧が載ったときにスマホへ通知します。</div>
     <button type="button" id="pushBtn">通知を受け取る</button>
   </div>`;
@@ -238,7 +238,7 @@ loadReads();
   const reg = await navigator.serviceWorker.register("/sw.js");
   const cur = await reg.pushManager.getSubscription();
   if (cur && Notification.permission === "granted") {
-    $("pushDesc").textContent = "このスマホに新しい回覧の通知が届きます。";
+    $("pushDesc").textContent = "このスマホに新しい回覧板の通知が届きます。";
     $("pushBtn").className = "done";
     $("pushBtn").textContent = "✓ 通知はオンになっています";
   }
@@ -253,7 +253,7 @@ loadReads();
       const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
       const r = await fetch("/api/sub/" + S, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(sub) });
       if (r.ok) {
-        $("pushDesc").textContent = "設定完了！新しい回覧が載るとお知らせが届きます。";
+        $("pushDesc").textContent = "設定完了！新しい回覧板が載るとお知らせが届きます。";
         $("pushBtn").className = "done";
         $("pushBtn").textContent = "✓ 通知はオンになっています";
       }
@@ -280,7 +280,7 @@ async function postPage(slug, env, ok, req) {
       : "まだ確認した人はいません";
     return `<div class="c"><div class="d">${esc(x.d)}</div><div class="t">${esc(x.t)}</div>
       <div class="readers"><span class="badge">確認済み ${rs.length}人</span><div style="margin-top:6px">${names}</div></div>
-      <button class="r" data-id="${x.n}">この回覧を削除</button></div>`;
+      <button class="r" data-id="${x.n}">この回覧板を削除</button></div>`;
   }).join("");
 
   const body = `<h1>${esc(g.name)}<br>回覧を載せる</h1><div class="c">
@@ -292,7 +292,7 @@ async function postPage(slug, env, ok, req) {
 <button id="send" type="button">載せて通知を送る</button><div id="m" style="color:var(--g)">${ok ? "載せて、登録者に通知を送りました。" : ""}</div></div>
 <button class="r" id="out" type="button" style="margin-bottom:24px">ログアウト</button><h1 style="font-size:26px">載せたもの・確認状況</h1>${list || `<div class="c">まだありません。</div>`}`;
 
-  return page("回覧を載せる", body, String.raw`
+  return page("回覧板を載せる", body, String.raw`
 const $=i=>document.getElementById(i),S="${slug}";
 const msg=(t,ok)=>{$("m").textContent=t;$("m").style.color=ok?"var(--g)":"var(--err)"};
 $("pick").onclick=()=>$("file").click();
@@ -309,7 +309,7 @@ const r=await fetch("/api/post/"+S,{method:"POST",body:fd}),d=await r.json().cat
 if(!r.ok||!d.ok)throw new Error(d.message||"うまく載せられませんでした。")}
 location.href=location.pathname+"?ok=1"}catch(e){msg(e.message)}finally{$("send").disabled=false}};
 document.querySelectorAll("button[data-id]").forEach(b=>b.onclick=async()=>{
-if(!confirm("この回覧を削除します。よろしいですか?"))return;
+if(!confirm("この回覧板を削除します。よろしいですか?"))return;
 const r=await fetch("/api/del/"+S,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:b.dataset.id})}),d=await r.json().catch(()=>({}));
 if(r.ok&&d.ok)location.href=location.pathname;else msg(d.message||"削除できませんでした。")});`);
 }
@@ -381,7 +381,7 @@ async function apiRead(slug, req, env) {
   const id = String(b.id || ""), uid = String(b.uid || "").slice(0, 64), name = String(b.name || "").trim().slice(0, 20);
   if (!id || !uid || !name) return json({ ok: false, message: "入力が足りません。" }, 400);
   const idx = await env.FILES.get("i:" + slug, "json") || [];
-  if (!idx.some(x => x.n === id)) return json({ ok: false, message: "回覧が見つかりません。" }, 404);
+  if (!idx.some(x => x.n === id)) return json({ ok: false, message: "回覧板が見つかりません。" }, 404);
 
   const key = `r:${slug}:${id}`;
   const list = await env.FILES.get(key, "json") || [];
