@@ -475,17 +475,56 @@ async function apiNew(req, env) {
   if (!new RegExp(`^${SLUG}$`).test(b.slug || "")) return json({ ok: false, message: "グループIDは半角の小文字英数字とハイフンで、2〜30文字にしてください。" }, 400);
   if (!b.name || b.name.length > 40 || !b.pw || b.pw.length < 4) return json({ ok: false, message: "名前と、4文字以上の合言葉を入れてください。" }, 400);
   await env.FILES.put("g:" + b.slug, JSON.stringify({ name: b.name, h: await sha(b.slug + ":" + b.pw) }));
+  const gl = await groupList(env), gi = gl.findIndex(x => x.s === b.slug);
+  if (gi < 0) gl.push({ s: b.slug, n: b.name }); else gl[gi].n = b.name;
+  await env.FILES.put("gl", JSON.stringify(gl));
   const ks = await env.FILES.list({ prefix: "l:" + b.slug + ":" });
   await Promise.all(ks.keys.map(k => env.FILES.delete(k.name)));
   return json({ ok: true, slug: b.slug });
 }
+
+// ---- グループ検索(トップページ) ----
+// グループの一覧は "gl" というキーにまとめて持つ(最初の1回だけ、保存済みのグループから作る)
+async function groupList(env) {
+  let gl = await env.FILES.get("gl", "json");
+  if (!gl) {
+    gl = [];
+    let cursor;
+    do {
+      const r = await env.FILES.list({ prefix: "g:", cursor });
+      for (const k of r.keys) { const g = await env.FILES.get(k.name, "json"); if (g) gl.push({ s: k.name.slice(2), n: g.name }); }
+      cursor = r.list_complete ? null : r.cursor;
+    } while (cursor);
+    await env.FILES.put("gl", JSON.stringify(gl));
+  }
+  return gl;
+}
+async function apiGroups(u, env) {
+  const q = (u.searchParams.get("q") || "").trim().toLowerCase().slice(0, 40);
+  if (!q) return json({ groups: [] });
+  const gl = await groupList(env);
+  return json({ groups: gl.filter(x => x.n.toLowerCase().includes(q) || x.s.includes(q)).slice(0, 20) });
+}
+const home = () => page("回覧板", `<h1>回覧板</h1><div class="c">
+<label>グループの名前でさがす</label><input id="q" placeholder="例: 1条1丁目" autocomplete="off">
+<div id="n" class="d"></div><div id="r"></div></div>`, String.raw`
+const $=i=>document.getElementById(i);let t;
+$("q").oninput=()=>{clearTimeout(t);t=setTimeout(go,300)};
+async function go(){const q=$("q").value.trim(),r=$("r"),n=$("n");
+if(!q){r.textContent="";n.textContent="";return}
+try{const d=await(await fetch("/api/groups?q="+encodeURIComponent(q))).json();
+if(q!==$("q").value.trim())return;
+r.textContent="";n.textContent=d.groups.length?d.groups.length+"件見つかりました":"見つかりません。";
+d.groups.forEach(g=>{const a=document.createElement("a");a.className="b";a.href="/g/"+g.s;a.textContent=g.n;r.append(a)})}
+catch(e){n.textContent="うまくいきませんでした。もう一度ためしてください。"}}`);
 
 export default {
   async fetch(req, env) {
     const u = new URL(req.url), p = u.pathname, post = req.method === "POST";
     try {
       let r;
-      if (p === "/") return page("回覧板", `<h1>回覧板</h1><div class="c">グループごとのアドレスを開いてください。</div>`);
+      if (p === "/") return home();
+      if (p === "/api/groups") return apiGroups(u, env);
       if (p === "/sw.js") return swScript();
       if (p === "/new") return newPage();
       if (p === "/login") return loginPage(u.searchParams.get("g") || "");
