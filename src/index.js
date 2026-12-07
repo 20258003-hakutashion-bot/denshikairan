@@ -1,5 +1,6 @@
 // 回覧板サイト(複数グループ・Webプッシュ通知・既読確認対応) Cloudflare Workers + KV
 // 見る画面: /g/グループID  載せる画面: /g/グループID/post  グループ登録: /new
+// 階層対応: 小グループは登録時に「大グループID」を指定。大グループの投稿は、配下の小グループの画面に自動で出て、通知も一斉に届く
 // 必要な環境変数(Secrets): ADMIN_PASS, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY
 
 const MAX = 10 * 1024 * 1024, KEEP = 100;
@@ -141,19 +142,35 @@ async function session(req, env, slug) {
 const needLogin = () => json({ ok: false, message: "ログインし直してください。" }, 401);
 
 // ---- 見る画面(住民用：通知登録＋「見ました」機能つき) ----
+// ---- 階層(大グループ→小グループ) ----
+// 小グループの g レコードに p(大グループのID)が入る。大グループの投稿は、小グループの画面で「閲覧時に」合成する(後から加入した小グループにも見える)
+// 既読キー: 自分のグループの投稿は r:グループ:ID、大グループの投稿を小グループの人が見た記録は r:大グループ:ID:小グループ(書き込みの衝突を避けるため小グループごとに分ける)
+const rkey = (owner, id, viewer) => owner === viewer ? `r:${owner}:${id}` : `r:${owner}:${id}:${viewer}`;
+const readKeys = (owner, id, kids) => [`r:${owner}:${id}`, ...kids.map(k => rkey(owner, id, k.s))];
+const PARENT_SHOW = 50, DETAIL = 30;
+async function feed(slug, g, env) {
+  const own = (await env.FILES.get("i:" + slug, "json") || []).map(x => ({ ...x, o: slug }));
+  if (!g.p) return own;
+  const pg = await env.FILES.get("g:" + g.p, "json");
+  if (!pg) return own;
+  const par = (await env.FILES.get("i:" + g.p, "json") || []).slice(0, PARENT_SHOW).map(x => ({ ...x, o: g.p, on: pg.name }));
+  return [...own, ...par].sort((a, b) => (b.ts || 0) - (a.ts || 0));
+}
 const FN = /^[0-9a-f]{32}\.(pdf|jpg|png|doc|docx)$/;
 const filesOf = x => x.a || (x.n.endsWith(".txt") ? [] : [x.n]);
 const bodyHtml = x => x.b ? `<div style="margin:10px 0;word-break:break-word">${esc(x.b).replace(/\n/g, "<br>")}</div>` : "";
 async function view(slug, env) {
   const g = await env.FILES.get("g:" + slug, "json");
   if (!g) return notFound();
-  const idx = await env.FILES.get("i:" + slug, "json") || [];
-  const items = idx.map(x => `<div class="c"><div class="d">${esc(x.d)}</div><div class="t">${esc(x.t)}</div>`
+  const idx = await feed(slug, g, env);
+  const kids = (await groupList(env)).filter(x => x.p === slug);
+  const items = idx.map(x => `<div class="c"><div class="d">${x.on ? `<span class="badge">${esc(x.on)}より</span>` : ""}${esc(x.d)}</div><div class="t">${esc(x.t)}</div>`
     + bodyHtml(x)
     + filesOf(x).map((f, i, a) => (/jpg|png/.test(f) ? `<a href="/f/${f}"><img loading="lazy" src="/f/${f}" alt="${esc(x.t)}"></a>` : "")
       + `<a class="b" href="/f/${f}">${a.length > 1 ? (i + 1) + "つ目の" : ""}${LABEL[f.split(".")[1]]}を開く</a>`).join("")
     + `<button type="button" class="outline read-btn" data-id="${x.n}">見ました（確認）</button></div>`).join("") || `<div class="c">まだ回覧はありません。</div>`;
 
+  const kidsBox = kids.length ? `<div class="c"><div class="t">この大グループの小グループ</div>${kids.map(k => `<a class="b" href="/g/${k.s}">${esc(k.n)}</a>`).join("")}</div>` : "";
   const topBox = `
   <div class="c notice" id="nameBox">
     <div id="nameEdit">
@@ -267,41 +284,70 @@ loadReads();
   };
 })();`;
 
-  return page(g.name + "の回覧板", `<h1>${esc(g.name)}の回覧板</h1>${topBox}${items}`, script, `<link rel="manifest" href="/g/${slug}/manifest.json">`);
+  return page(g.name + "の回覧板", `<h1>${esc(g.name)}の回覧板</h1>${topBox}${kidsBox}${items}`, script, `<link rel="manifest" href="/g/${slug}/manifest.json">`);
 }
 
 // ---- 載せる画面(役員用：誰が見たか一覧つき) ----
 async function postPage(slug, env, ok, req) {
   const g = await session(req, env, slug);
   if (!g) return Response.redirect(new URL(req.url).origin + "/login?g=" + slug, 302);
+  const gl = await groupList(env);
+  const kids = gl.filter(x => x.p === slug);
+  const gname = Object.fromEntries(gl.map(x => [x.s, x.n]));
+  gname[slug] = g.name;
   const idx = await env.FILES.get("i:" + slug, "json") || [];
-  const subs = await env.FILES.get("p:" + slug, "json") || [];
-  const readsList = await Promise.all(idx.map(x => env.FILES.get(`r:${slug}:${x.n}`, "json")));
+  const order = [slug, ...kids.map(k => k.s)];
+  const subLists = await Promise.all(order.map(s => env.FILES.get("p:" + s, "json")));
+  const subCount = new Set(subLists.flatMap(l => (l || []).map(x => x.endpoint))).size;
+  // 小グループが多いと読み込みが増えるので、内訳つきの集計は新しい DETAIL 件まで
+  const readsBy = await Promise.all(idx.map((x, i) => (kids.length && i >= DETAIL) ? null
+    : Promise.all(order.map(s => env.FILES.get(rkey(slug, x.n, s), "json")))));
+  const fmtR = r => `${esc(r.name)}<span style="font-size:15px">(${esc(r.at)})</span>`;
+  const readers = lists => {
+    if (!lists) return `<div class="d">古い回覧のため、小グループごとの集計は省略しています。</div>`;
+    const total = lists.reduce((n, l) => n + (l || []).length, 0);
+    const head = `<span class="badge">確認済み ${total}人</span>`;
+    if (order.length === 1) { const rs = lists[0] || []; return head + `<div style="margin-top:6px">${rs.length ? rs.map(fmtR).join("、") : "まだ確認した人はいません"}</div>`; }
+    return head + order.map((s, i) => { const rs = lists[i] || []; return `<div style="margin-top:6px"><strong>${esc(gname[s] || s)}</strong>(${rs.length}人)${rs.length ? ": " + rs.map(fmtR).join("、") : ""}</div>`; }).join("");
+  };
+  const list = idx.map((x, i) => `<div class="c"><div class="d">${esc(x.d)}</div><div class="t">${esc(x.t)}</div>
+      ${bodyHtml(x)}<div class="readers">${readers(readsBy[i])}</div>
+      <button class="r" data-id="${x.n}">この回覧板を削除</button></div>`).join("");
 
-  const list = idx.map((x, i) => {
-    const rs = readsList[i] || [];
-    const names = rs.length
-      ? rs.map(r => `${esc(r.name)}<span style="font-size:15px">(${esc(r.at)})</span>`).join("、")
-      : "まだ確認した人はいません";
-    return `<div class="c"><div class="d">${esc(x.d)}</div><div class="t">${esc(x.t)}</div>
-      ${bodyHtml(x)}<div class="readers"><span class="badge">確認済み ${rs.length}人</span><div style="margin-top:6px">${names}</div></div>
-      <button class="r" data-id="${x.n}">この回覧板を削除</button></div>`;
-  }).join("");
+  // 小グループの役員用: 大グループからの回覧と、自分のグループの確認状況
+  const bigs = kids.length ? [] : gl.filter(x => !x.p && x.s !== slug);
+  const parentBox = kids.length ? "" : `<div class="c"><div class="t">所属する大グループ</div>
+<div class="d" style="margin-bottom:6px">選ぶと、大グループの回覧がこのグループの画面にも出ます。あとから変えられます。</div>
+<select id="par" style="width:100%;font:inherit;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 10px">
+<option value="">選ばない</option>${bigs.map(x => `<option value="${esc(x.s)}"${x.s === g.p ? " selected" : ""}>${esc(x.n)}（${esc(x.s)}）</option>`).join("")}</select>
+<button id="parBtn" type="button" class="outline">この内容で保存</button><div id="pm" style="font-weight:bold;margin-top:8px"></div></div>`;
+  let inherited = "";
+  if (g.p) {
+    const pg = await env.FILES.get("g:" + g.p, "json");
+    const pidx = pg ? (await env.FILES.get("i:" + g.p, "json") || []).slice(0, DETAIL) : [];
+    const pr = await Promise.all(pidx.map(x => env.FILES.get(rkey(g.p, x.n, slug), "json")));
+    const fmt1 = r => `${esc(r.name)}<span style="font-size:15px">(${esc(r.at)})</span>`;
+    if (pidx.length) inherited = `<h1 style="font-size:26px;margin-top:32px">大グループ(${esc(pg.name)})からの回覧・確認状況</h1>` + pidx.map((x, i) => {
+      const rs = pr[i] || [];
+      return `<div class="c"><div class="d"><span class="badge">${esc(pg.name)}より</span>${esc(x.d)}</div><div class="t">${esc(x.t)}</div>${bodyHtml(x)}<div class="readers"><span class="badge">確認済み ${rs.length}人</span><div style="margin-top:6px">${rs.length ? rs.map(fmt1).join("、") : "まだ確認した人はいません"}</div></div></div>`;
+    }).join("");
+  }
 
   const body = `<h1>${esc(g.name)}<br>回覧を載せる</h1><div class="c">
-<div class="d" style="margin-bottom:8px">通知登録中のスマホ：<strong>${subs.length}台</strong></div>
+<div class="d" style="margin-bottom:8px">通知登録中のスマホ：<strong>${subCount}台</strong>${kids.length ? `（小グループ${kids.length}件の分を含む）` : ""}</div>${kids.length ? `<div class="d" style="margin-bottom:8px">この大グループに載せた回覧は、配下の小グループの全員に届きます。</div>` : ""}
 <label>文章(書かなくても大丈夫です)</label><textarea id="text" maxlength="2000" rows="5" placeholder="ここに文章を書けます" style="width:100%;font:inherit;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 14px"></textarea>
 <button id="pick" type="button" class="outline">ファイル・写真をつける(なくても大丈夫です)</button>
 <input id="file" type="file" multiple hidden accept="image/*,application/pdf,.pdf,.doc,.docx">
 <div id="fn" class="t">まだ選んでいません</div>
 <label>題名(書かなくても大丈夫です)</label><input id="title" maxlength="100">
 <button id="send" type="button">載せて通知を送る</button><div id="m" style="color:var(--g)">${ok ? "載せて、登録者に通知を送りました。" : ""}</div></div>
-<button class="r" id="out" type="button" style="margin-bottom:24px">ログアウト</button><h1 style="font-size:26px">載せたもの・確認状況</h1>${list || `<div class="c">まだありません。</div>`}`;
+${parentBox}<button class="r" id="out" type="button" style="margin-bottom:24px">ログアウト</button><h1 style="font-size:26px">載せたもの・確認状況</h1>${list || `<div class="c">まだありません。</div>`}${inherited}`;
 
   return page("回覧板を載せる", body, String.raw`
 const $=i=>document.getElementById(i),S="${slug}";
 const msg=(t,ok)=>{$("m").textContent=t;$("m").style.color=ok?"var(--g)":"var(--err)"};
 $("pick").onclick=()=>$("file").click();
+if($("parBtn"))$("parBtn").onclick=async()=>{const r=await fetch("/api/parent/"+S,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({parent:$("par").value})}),d=await r.json().catch(()=>({})),ok=r.ok&&d.ok,m=$("pm");m.style.color=ok?"var(--g)":"var(--err)";m.textContent=ok?"保存しました。":(d.message||"保存できませんでした。");if(ok)setTimeout(()=>location.reload(),700)};
 $("out").onclick=async()=>{await fetch("/api/logout",{method:"POST"});location.href="/login?g="+S};
 let picked=[];
 function render(){const el=$("fn");el.textContent="";
@@ -354,23 +400,29 @@ async function apiPost(slug, req, env) {
     if (!r || !r.value || !r.metadata || r.metadata.s !== slug) return json({ ok: false, message: "ファイルが見つかりません。もう一度やり直してください。" }, 400);
   }
   const entry = names.length === 1 && !text
-    ? { n: names[0], t: title || "回覧板", d: today() }
-    : { n: crypto.randomUUID().replaceAll("-", "") + ".txt", t: title || (text ? text.split("\n")[0].slice(0, 30) : "回覧板"), d: today(),
+    ? { n: names[0], t: title || "回覧板", d: today(), ts: Date.now() }
+    : { n: crypto.randomUUID().replaceAll("-", "") + ".txt", t: title || (text ? text.split("\n")[0].slice(0, 30) : "回覧板"), d: today(), ts: Date.now(),
         ...(text ? { b: text } : {}), ...(names.length ? { a: names } : {}) };
+  const kids = (await groupList(env)).filter(x => x.p === slug);
   const idx = await env.FILES.get("i:" + slug, "json") || [];
   idx.unshift(entry);
   const old = idx.splice(KEEP);
   await env.FILES.put("i:" + slug, JSON.stringify(idx));
-  await Promise.all(old.flatMap(x => [...filesOf(x).map(f => env.FILES.delete("f:" + f)), env.FILES.delete(`r:${slug}:${x.n}`)]));
+  await Promise.all(old.flatMap(x => [...filesOf(x).map(f => env.FILES.delete("f:" + f)), ...readKeys(slug, x.n, kids).map(k => env.FILES.delete(k))]));
 
-  // 新しい投稿は1回だけ通知
+  // 新しい投稿は1回だけ通知(大グループの投稿は、配下の小グループの登録者にも届ける)
+  // 小グループ→大グループの順に送り、同じスマホが両方に登録していても1回だけ(小グループの画面を開く)
   {
-    const subs = await env.FILES.get("p:" + slug, "json") || [];
-    if (subs.length) {
-      const payload = JSON.stringify({ title: `${g.name}の回覧板`, body: `新しい回覧「${entry.t}」が届きました`, url: `/g/${slug}` });
-      const results = await Promise.all(subs.map(s => sendWebPush(s, payload, env).catch(() => true)));
-      const alive = subs.filter((_, i) => results[i]);
-      if (alive.length !== subs.length) await env.FILES.put("p:" + slug, JSON.stringify(alive));
+    const seen = new Set();
+    for (const s of [...kids.map(k => k.s), slug]) {
+      const subs = await env.FILES.get("p:" + s, "json") || [];
+      const todo = subs.filter(x => !seen.has(x.endpoint));
+      todo.forEach(x => seen.add(x.endpoint));
+      if (!todo.length) continue;
+      const payload = JSON.stringify({ title: `${g.name}の回覧板`, body: `新しい回覧「${entry.t}」が届きました`, url: `/g/${s}` });
+      const results = await Promise.all(todo.map(x => sendWebPush(x, payload, env).catch(() => true)));
+      const dead = new Set(todo.filter((_, i) => !results[i]).map(x => x.endpoint));
+      if (dead.size) await env.FILES.put("p:" + s, JSON.stringify(subs.filter(x => !dead.has(x.endpoint))));
     }
   }
   return json({ ok: true });
@@ -381,11 +433,12 @@ async function apiDel(slug, req, env) {
   if (!await session(req, env, slug)) return needLogin();
   const b = await req.json().catch(() => ({}));
   const idx = await env.FILES.get("i:" + slug, "json") || [];
+  const kids = (await groupList(env)).filter(x => x.p === slug);
   const ent = idx.find(x => x.n === b.id);
   if (ent) {
     await Promise.all([
       ...filesOf(ent).map(f => env.FILES.delete("f:" + f)),
-      env.FILES.delete(`r:${slug}:${b.id}`),
+      ...readKeys(slug, b.id, kids).map(k => env.FILES.delete(k)),
       env.FILES.put("i:" + slug, JSON.stringify(idx.filter(x => x.n !== b.id)))
     ]);
   }
@@ -410,10 +463,14 @@ async function apiRead(slug, req, env) {
   const b = await req.json().catch(() => ({}));
   const id = String(b.id || ""), uid = String(b.uid || "").slice(0, 64), name = String(b.name || "").trim().slice(0, 20);
   if (!id || !uid || !name) return json({ ok: false, message: "入力が足りません。" }, 400);
-  const idx = await env.FILES.get("i:" + slug, "json") || [];
-  if (!idx.some(x => x.n === id)) return json({ ok: false, message: "回覧板が見つかりません。" }, 404);
+  const g = await env.FILES.get("g:" + slug, "json");
+  if (!g) return json({ ok: false, message: "グループが見つかりません。" }, 404);
+  let owner = null;
+  if ((await env.FILES.get("i:" + slug, "json") || []).some(x => x.n === id)) owner = slug;
+  else if (g.p && (await env.FILES.get("i:" + g.p, "json") || []).some(x => x.n === id)) owner = g.p;
+  if (!owner) return json({ ok: false, message: "回覧板が見つかりません。" }, 404);
 
-  const key = `r:${slug}:${id}`;
+  const key = rkey(owner, id, slug);
   const list = await env.FILES.get(key, "json") || [];
   const at = nowStr();
   const next = list.filter(x => x.uid !== uid);
@@ -423,16 +480,40 @@ async function apiRead(slug, req, env) {
 }
 
 async function apiReads(slug, uid, env) {
-  const idx = await env.FILES.get("i:" + slug, "json") || [];
+  const g = await env.FILES.get("g:" + slug, "json");
   const mine = {};
-  if (uid) {
-    const lists = await Promise.all(idx.map(x => env.FILES.get(`r:${slug}:${x.n}`, "json")));
+  if (uid && g) {
+    const idx = await feed(slug, g, env);
+    const lists = await Promise.all(idx.map(x => env.FILES.get(rkey(x.o, x.n, slug), "json")));
     idx.forEach((x, i) => {
       const hit = (lists[i] || []).find(r => r.uid === uid);
       if (hit) mine[x.n] = { name: hit.name, at: hit.at };
     });
   }
   return json({ ok: true, mine });
+}
+
+// ---- 大グループの一覧と、小グループからの「大グループを選ぶ・変える」 ----
+async function apiBigs(env) {
+  const gl = await groupList(env);
+  return json({ groups: gl.filter(x => !x.p).map(x => ({ s: x.s, n: x.n })) });
+}
+async function apiParent(slug, req, env) {
+  const g = await session(req, env, slug);
+  if (!g) return needLogin();
+  const b = await req.json().catch(() => ({}));
+  const parent = String(b.parent || "").trim();
+  const gl = await groupList(env);
+  if (parent) {
+    const pg = await env.FILES.get("g:" + parent, "json");
+    if (parent === slug || !pg || pg.p) return json({ ok: false, message: "その大グループは選べません。一覧から選び直してください。" }, 400);
+    if (gl.some(x => x.p === slug)) return json({ ok: false, message: "このグループは大グループなので、ほかの大グループには入れません。" }, 400);
+  }
+  const { p: _old, ...rest } = g;
+  await env.FILES.put("g:" + slug, JSON.stringify({ ...rest, ...(parent ? { p: parent } : {}) }));
+  const gi = gl.findIndex(x => x.s === slug);
+  if (gi >= 0) { const { p: _o, ...r2 } = gl[gi]; gl[gi] = { ...r2, ...(parent ? { p: parent } : {}) }; await env.FILES.put("gl", JSON.stringify(gl)); }
+  return json({ ok: true });
 }
 
 async function file(n, env) {
@@ -484,11 +565,13 @@ const newPage = () => page("グループを登録", `<h1>グループを登録</
 <label>管理用の合言葉</label><input id="ad" type="password">
 <label>グループID(半角の小文字英数字とハイフン、2〜30文字)</label><input id="sl" placeholder="例: 1-1">
 <label>グループの名前</label><input id="nm" maxlength="40" placeholder="例: 1条1丁目">
+<label>所属する大グループ(あとから変えられます。大グループを作るときは「選ばない」)</label><select id="pa" style="width:100%;font:inherit;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 14px"><option value="">選ばない</option></select>
 <label>載せる人用の合言葉(半角の小文字英数字4文字以上)</label><input id="pw">
 <button id="go" type="button">登録する</button><div id="m"></div></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>`, String.raw`
 const $=i=>document.getElementById(i);
-$("go").onclick=async()=>{const r=await fetch("/api/new",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({admin:$("ad").value,slug:$("sl").value.trim(),name:$("nm").value.trim(),pw:$("pw").value})}),d=await r.json().catch(()=>({}));
+fetch("/api/bigs").then(r=>r.json()).then(d=>d.groups.forEach(g=>{const o=document.createElement("option");o.value=g.s;o.textContent=g.n+"（"+g.s+"）";$("pa").append(o)})).catch(()=>{});
+$("go").onclick=async()=>{const r=await fetch("/api/new",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({admin:$("ad").value,slug:$("sl").value.trim(),name:$("nm").value.trim(),parent:$("pa").value.trim(),pw:$("pw").value})}),d=await r.json().catch(()=>({}));
 const m=$("m"),ok=r.ok&&d.ok;m.style.color=ok?"var(--g)":"var(--err)";m.textContent="";
 if(ok){const u=location.origin+"/g/"+d.slug;m.append("登録しました。");
 const w=document.createElement("div");w.style.cssText="color:var(--err);font-weight:bold;border:3px solid var(--err);border-radius:12px;padding:12px;margin:12px 0;white-space:pre-wrap";w.textContent="【必ずメモしてください】\nグループID: "+d.slug+"\n合言葉: "+$("pw").value+"\nこの画面を閉じると、合言葉は見られません。紙やスマホのメモに保存してください。";m.append(w);
@@ -505,9 +588,17 @@ async function apiNew(req, env) {
   if (l) await env.FILES.delete(lk);
   if (!new RegExp(`^${SLUG}$`).test(b.slug || "")) return json({ ok: false, message: "グループIDは半角の小文字英数字とハイフンで、2〜30文字にしてください。" }, 400);
   if (!b.name || b.name.length > 40 || !b.pw || b.pw.length < 4) return json({ ok: false, message: "名前と、4文字以上の合言葉を入れてください。" }, 400);
-  await env.FILES.put("g:" + b.slug, JSON.stringify({ name: b.name, h: await sha(b.slug + ":" + b.pw) }));
+  // 小グループとして登録する場合: つなげられない指定(自分自身・小グループ・小グループを持つグループ)はエラーにせず「選ばない」扱いにする
+  // 大グループがまだ無くてもOK。あとから「載せる画面」で選べる
+  let parent = String(b.parent || "").trim();
+  if (parent) {
+    const pg = await env.FILES.get("g:" + parent, "json");
+    if (parent === b.slug || !pg || pg.p || (await groupList(env)).some(x => x.p === b.slug)) parent = "";
+  }
+  await env.FILES.put("g:" + b.slug, JSON.stringify({ name: b.name, h: await sha(b.slug + ":" + b.pw), ...(parent ? { p: parent } : {}) }));
   const gl = await groupList(env), gi = gl.findIndex(x => x.s === b.slug);
-  if (gi < 0) gl.push({ s: b.slug, n: b.name }); else gl[gi].n = b.name;
+  const gent = { s: b.slug, n: b.name, ...(parent ? { p: parent } : {}) };
+  if (gi < 0) gl.push(gent); else gl[gi] = gent;
   await env.FILES.put("gl", JSON.stringify(gl));
   const ks = await env.FILES.list({ prefix: "l:" + b.slug + ":" });
   await Promise.all(ks.keys.map(k => env.FILES.delete(k.name)));
@@ -523,7 +614,7 @@ async function groupList(env) {
     let cursor;
     do {
       const r = await env.FILES.list({ prefix: "g:", cursor });
-      for (const k of r.keys) { const g = await env.FILES.get(k.name, "json"); if (g) gl.push({ s: k.name.slice(2), n: g.name }); }
+      for (const k of r.keys) { const g = await env.FILES.get(k.name, "json"); if (g) gl.push({ s: k.name.slice(2), n: g.name, ...(g.p ? { p: g.p } : {}) }); }
       cursor = r.list_complete ? null : r.cursor;
     } while (cursor);
     await env.FILES.put("gl", JSON.stringify(gl));
@@ -534,7 +625,7 @@ async function apiGroups(u, env) {
   const q = (u.searchParams.get("q") || "").trim().toLowerCase().slice(0, 40);
   if (!q) return json({ groups: [] });
   const gl = await groupList(env);
-  return json({ groups: gl.filter(x => x.n.toLowerCase().includes(q) || x.s.includes(q)).slice(0, 20) });
+  return json({ groups: gl.filter(x => x.n.toLowerCase().includes(q) || x.s.includes(q)).slice(0, 20).map(x => ({ ...x, pn: x.p ? (gl.find(y => y.s === x.p) || {}).n : undefined })) });
 }
 const home = () => page("回覧板", `<h1>回覧板</h1><div class="c">
 <label>グループの名前でさがす</label><input id="q" placeholder="例: 1条1丁目" autocomplete="off">
@@ -546,7 +637,7 @@ if(!q){r.textContent="";n.textContent="";return}
 try{const d=await(await fetch("/api/groups?q="+encodeURIComponent(q))).json();
 if(q!==$("q").value.trim())return;
 r.textContent="";n.textContent=d.groups.length?d.groups.length+"件見つかりました":"見つかりません。";
-d.groups.forEach(g=>{const a=document.createElement("a");a.className="b";a.href="/g/"+g.s;a.textContent=g.n;r.append(a)})}
+d.groups.forEach(g=>{const a=document.createElement("a");a.className="b";a.href="/g/"+g.s;a.textContent=g.n+(g.pn?"（"+g.pn+"）":"");r.append(a)})}
 catch(e){n.textContent="うまくいきませんでした。もう一度ためしてください。"}}`);
 
 // ---- タブのアイコン(菊水地区 電子回覧版のマーク) ----
@@ -560,6 +651,7 @@ export default {
       let r;
       if (p === "/") return home();
       if (p === "/api/groups") return apiGroups(u, env);
+      if (p === "/api/bigs") return apiBigs(env);
       if (p === "/icon.png" || p === "/favicon.ico") return icon();
       if (p === "/sw.js") return swScript();
       if (p === "/new") return newPage();
@@ -574,6 +666,7 @@ export default {
       if (post && (r = new RegExp(`^/api/post/(${SLUG})$`).exec(p))) return apiPost(r[1], req, env);
       if (post && (r = new RegExp(`^/api/del/(${SLUG})$`).exec(p))) return apiDel(r[1], req, env);
       if (post && (r = new RegExp(`^/api/sub/(${SLUG})$`).exec(p))) return apiSub(r[1], req, env);
+      if (post && (r = new RegExp(`^/api/parent/(${SLUG})$`).exec(p))) return apiParent(r[1], req, env);
       if (post && (r = new RegExp(`^/api/read/(${SLUG})$`).exec(p))) return apiRead(r[1], req, env);
       if (!post && (r = new RegExp(`^/api/reads/(${SLUG})$`).exec(p))) return apiReads(r[1], u.searchParams.get("uid") || "", env);
       if ((r = /^\/f\/([0-9a-f]{32}\.[a-z]+)$/.exec(p))) return file(r[1], env);
