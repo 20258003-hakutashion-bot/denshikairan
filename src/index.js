@@ -140,6 +140,8 @@ async function session(req, env, slug) {
 const needLogin = () => json({ ok: false, message: "ログインし直してください。" }, 401);
 
 // ---- 見る画面(住民用：通知登録＋「見ました」機能つき) ----
+const FN = /^[0-9a-f]{32}\.(pdf|jpg|png|doc|docx)$/;
+const filesOf = x => x.a || (x.n.endsWith(".txt") ? [] : [x.n]);
 const bodyHtml = x => x.b ? `<div style="margin:10px 0;word-break:break-word">${esc(x.b).replace(/\n/g, "<br>")}</div>` : "";
 async function view(slug, env) {
   const g = await env.FILES.get("g:" + slug, "json");
@@ -147,8 +149,8 @@ async function view(slug, env) {
   const idx = await env.FILES.get("i:" + slug, "json") || [];
   const items = idx.map(x => `<div class="c"><div class="d">${esc(x.d)}</div><div class="t">${esc(x.t)}</div>`
     + bodyHtml(x)
-    + (/jpg|png/.test(x.n) ? `<a href="/f/${x.n}"><img loading="lazy" src="/f/${x.n}" alt="${esc(x.t)}"></a>` : "")
-    + (x.n.endsWith(".txt") ? "" : `<a class="b" href="/f/${x.n}">${LABEL[x.n.split(".")[1]]}を開く</a>`)
+    + filesOf(x).map((f, i, a) => (/jpg|png/.test(f) ? `<a href="/f/${f}"><img loading="lazy" src="/f/${f}" alt="${esc(x.t)}"></a>` : "")
+      + `<a class="b" href="/f/${f}">${a.length > 1 ? (i + 1) + "つ目の" : ""}${LABEL[f.split(".")[1]]}を開く</a>`).join("")
     + `<button type="button" class="outline read-btn" data-id="${x.n}">見ました（確認）</button></div>`).join("") || `<div class="c">まだ回覧はありません。</div>`;
 
   const topBox = `
@@ -305,11 +307,13 @@ async function shrink(f){if(!f.type.startsWith("image/"))return f;try{const b=aw
 $("send").onclick=async()=>{
 const fs=[...$("file").files],tx=$("text").value.trim();if(!fs.length&&!tx)return msg("文章を書くか、ファイルを選んでください。");
 $("send").disabled=true;
-try{const jobs=[...fs.map(f=>[f]),...(tx?[[null]]:[])];for(let i=0;i<jobs.length;i++){const f=jobs[i][0];msg("送っています… ("+(i+1)+"/"+jobs.length+")",true);
-const fd=new FormData();if(f){fd.append("title",$("title").value||f.name.replace(/\.[^.]*$/,""));fd.append("file",await shrink(f),f.name)}else{fd.append("title",$("title").value);fd.append("text",tx)}
-if(i===jobs.length-1)fd.append("notify","1");
-const r=await fetch("/api/post/"+S,{method:"POST",body:fd}),d=await r.json().catch(()=>({}));
-if(!r.ok||!d.ok)throw new Error(d.message||"うまく載せられませんでした。")}
+try{const names=[];for(let i=0;i<fs.length;i++){msg("送っています… ("+(i+1)+"/"+fs.length+")",true);
+const r=await fetch("/api/upload/"+S,{method:"POST",body:await shrink(fs[i])}),d=await r.json().catch(()=>({}));
+if(!r.ok||!d.ok)throw new Error(d.message||"うまく載せられませんでした。");names.push(d.n)}
+msg("まとめて載せています…",true);
+const t0=$("title").value||(fs.length===1&&!tx?fs[0].name.replace(/\.[^.]*$/,""):"");
+const r=await fetch("/api/post/"+S,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({title:t0,text:tx,files:names})}),d=await r.json().catch(()=>({}));
+if(!r.ok||!d.ok)throw new Error(d.message||"うまく載せられませんでした。")
 location.href=location.pathname+"?ok=1"}catch(e){msg(e.message)}finally{$("send").disabled=false}};
 document.querySelectorAll("button[data-id]").forEach(b=>b.onclick=async()=>{
 if(!confirm("この回覧板を削除します。よろしいですか?"))return;
@@ -318,35 +322,43 @@ if(r.ok&&d.ok)location.href=location.pathname;else msg(d.message||"削除でき�
 }
 
 // ---- API: 投稿 + プッシュ通知一斉送信 ----
+async function apiUpload(slug, req, env) {
+  if (!await session(req, env, slug)) return needLogin();
+  const buf = await req.arrayBuffer();
+  if (!buf.byteLength) return json({ ok: false, message: "空のファイルです。" }, 400);
+  if (buf.byteLength > MAX) return json({ ok: false, message: "ファイルが大きすぎます(1つ10MBまで)。" }, 413);
+  const ext = detect(new Uint8Array(buf.slice(0, 8)));
+  if (!ext) return json({ ok: false, message: "このファイルは載せられません。PDF・写真・Wordを選んでください。" }, 400);
+  const n = crypto.randomUUID().replaceAll("-", "") + "." + ext;
+  await env.FILES.put("f:" + n, buf, { metadata: { s: slug } });
+  return json({ ok: true, n });
+}
 async function apiPost(slug, req, env) {
   const g = await session(req, env, slug);
   if (!g) return needLogin();
-  const fd = await req.formData();
-  const file = fd.get("file"), text = String(fd.get("text") || "").trim().slice(0, 2000);
-  let n, title = String(fd.get("title") || "").trim().slice(0, 100);
-  if (!file || typeof file === "string") {
-    if (!text) return json({ ok: false, message: "文章かファイルを入れてください。" }, 400);
-    n = crypto.randomUUID().replaceAll("-", "") + ".txt";
-    title = title || text.split("\n")[0].slice(0, 30);
-  } else {
-    if (file.size > MAX) return json({ ok: false, message: "ファイルが大きすぎます(1つ10MBまで)。" }, 413);
-    const buf = await file.arrayBuffer(), ext = detect(new Uint8Array(buf.slice(0, 8)));
-    if (!ext) return json({ ok: false, message: "このファイルは載せられません。PDF・写真・Wordを選んでください。" }, 400);
-    n = crypto.randomUUID().replaceAll("-", "") + "." + ext;
-    title = title || "回覧板";
-    await env.FILES.put("f:" + n, buf);
+  const b = await req.json().catch(() => ({}));
+  const text = String(b.text || "").trim().slice(0, 2000), names = Array.isArray(b.files) ? b.files.slice(0, 10) : [];
+  const title = String(b.title || "").trim().slice(0, 100);
+  if (!text && !names.length) return json({ ok: false, message: "文章かファイルを入れてください。" }, 400);
+  for (const f of names) {
+    const r = FN.test(f) ? await env.FILES.getWithMetadata("f:" + f, { type: "stream" }) : null;
+    if (!r || !r.value || !r.metadata || r.metadata.s !== slug) return json({ ok: false, message: "ファイルが見つかりません。もう一度やり直してください。" }, 400);
   }
+  const entry = names.length === 1 && !text
+    ? { n: names[0], t: title || "回覧板", d: today() }
+    : { n: crypto.randomUUID().replaceAll("-", "") + ".txt", t: title || (text ? text.split("\n")[0].slice(0, 30) : "回覧板"), d: today(),
+        ...(text ? { b: text } : {}), ...(names.length ? { a: names } : {}) };
   const idx = await env.FILES.get("i:" + slug, "json") || [];
-  idx.unshift({ n, t: title, d: today(), ...(text ? { b: text } : {}) });
+  idx.unshift(entry);
   const old = idx.splice(KEEP);
   await env.FILES.put("i:" + slug, JSON.stringify(idx));
-  await Promise.all(old.flatMap(x => [env.FILES.delete("f:" + x.n), env.FILES.delete(`r:${slug}:${x.n}`)]));
+  await Promise.all(old.flatMap(x => [...filesOf(x).map(f => env.FILES.delete("f:" + f)), env.FILES.delete(`r:${slug}:${x.n}`)]));
 
-  // 複数枚同時アップロード時は最後の1枚でまとめて1回通知
-  if (fd.get("notify") === "1") {
+  // 新しい投稿は1回だけ通知
+  {
     const subs = await env.FILES.get("p:" + slug, "json") || [];
     if (subs.length) {
-      const payload = JSON.stringify({ title: `${g.name}の回覧板`, body: `新しい回覧「${title}」が届きました`, url: `/g/${slug}` });
+      const payload = JSON.stringify({ title: `${g.name}の回覧板`, body: `新しい回覧「${entry.t}」が届きました`, url: `/g/${slug}` });
       const results = await Promise.all(subs.map(s => sendWebPush(s, payload, env).catch(() => true)));
       const alive = subs.filter((_, i) => results[i]);
       if (alive.length !== subs.length) await env.FILES.put("p:" + slug, JSON.stringify(alive));
@@ -360,9 +372,10 @@ async function apiDel(slug, req, env) {
   if (!await session(req, env, slug)) return needLogin();
   const b = await req.json().catch(() => ({}));
   const idx = await env.FILES.get("i:" + slug, "json") || [];
-  if (idx.some(x => x.n === b.id)) {
+  const ent = idx.find(x => x.n === b.id);
+  if (ent) {
     await Promise.all([
-      env.FILES.delete("f:" + b.id),
+      ...filesOf(ent).map(f => env.FILES.delete("f:" + f)),
       env.FILES.delete(`r:${slug}:${b.id}`),
       env.FILES.put("i:" + slug, JSON.stringify(idx.filter(x => x.n !== b.id)))
     ]);
@@ -543,6 +556,7 @@ export default {
       if ((r = new RegExp(`^/g/(${SLUG})/?$`).exec(p))) return view(r[1], env);
       if ((r = new RegExp(`^/g/(${SLUG})/manifest\\.json$`).exec(p))) return manifest(r[1], env);
       if ((r = new RegExp(`^/g/(${SLUG})/post/?$`).exec(p))) return postPage(r[1], env, u.searchParams.has("ok"), req);
+      if (post && (r = new RegExp(`^/api/upload/(${SLUG})$`).exec(p))) return apiUpload(r[1], req, env);
       if (post && (r = new RegExp(`^/api/post/(${SLUG})$`).exec(p))) return apiPost(r[1], req, env);
       if (post && (r = new RegExp(`^/api/del/(${SLUG})$`).exec(p))) return apiDel(r[1], req, env);
       if (post && (r = new RegExp(`^/api/sub/(${SLUG})$`).exec(p))) return apiSub(r[1], req, env);
