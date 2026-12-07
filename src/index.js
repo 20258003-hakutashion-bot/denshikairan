@@ -315,8 +315,8 @@ async function postPage(slug, env, ok, req) {
       <button class="r" data-id="${x.n}">この回覧板を削除</button></div>`).join("");
 
   // 小グループの役員用: 大グループからの回覧と、自分のグループの確認状況
-  const bigs = kids.length ? [] : gl.filter(x => !x.p && x.s !== slug);
-  const parentBox = kids.length ? "" : `<div class="c"><div class="t">所属する大グループ</div>
+  const bigs = (kids.length || g.k === "big") ? [] : gl.filter(x => !x.p && x.k !== "small" && x.s !== slug);
+  const parentBox = (kids.length || g.k === "big") ? "" : `<div class="c"><div class="t">所属する大グループ</div>
 <div class="d" style="margin-bottom:6px">選ぶと、大グループの回覧がこのグループの画面にも出ます。あとから変えられます。</div>
 <select id="par" style="width:100%;font:inherit;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 10px">
 <option value="">選ばない</option>${bigs.map(x => `<option value="${esc(x.s)}"${x.s === g.p ? " selected" : ""}>${esc(x.n)}（${esc(x.s)}）</option>`).join("")}</select>
@@ -496,17 +496,18 @@ async function apiReads(slug, uid, env) {
 // ---- 大グループの一覧と、小グループからの「大グループを選ぶ・変える」 ----
 async function apiBigs(env) {
   const gl = await groupList(env);
-  return json({ groups: gl.filter(x => !x.p).map(x => ({ s: x.s, n: x.n })) });
+  return json({ groups: gl.filter(x => !x.p && x.k !== "small").map(x => ({ s: x.s, n: x.n })) });
 }
 async function apiParent(slug, req, env) {
   const g = await session(req, env, slug);
   if (!g) return needLogin();
+  if (g.k === "big") return json({ ok: false, message: "大グループは、ほかの大グループには入れません。" }, 400);
   const b = await req.json().catch(() => ({}));
   const parent = String(b.parent || "").trim();
   const gl = await groupList(env);
   if (parent) {
     const pg = await env.FILES.get("g:" + parent, "json");
-    if (parent === slug || !pg || pg.p) return json({ ok: false, message: "その大グループは選べません。一覧から選び直してください。" }, 400);
+    if (parent === slug || !pg || pg.p || pg.k === "small") return json({ ok: false, message: "その大グループは選べません。一覧から選び直してください。" }, 400);
     if (gl.some(x => x.p === slug)) return json({ ok: false, message: "このグループは大グループなので、ほかの大グループには入れません。" }, 400);
   }
   const { p: _old, ...rest } = g;
@@ -565,13 +566,15 @@ const newPage = () => page("グループを登録", `<h1>グループを登録</
 <label>管理用の合言葉</label><input id="ad" type="password">
 <label>グループID(半角の小文字英数字とハイフン、2〜30文字)</label><input id="sl" placeholder="例: 1-1">
 <label>グループの名前</label><input id="nm" maxlength="40" placeholder="例: 1条1丁目">
-<label>所属する大グループ(あとから変えられます。大グループを作るときは「選ばない」)</label><select id="pa" style="width:100%;font:inherit;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 14px"><option value="">選ばない</option></select>
+<label>グループの種類</label><select id="kd" style="width:100%;font:inherit;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 14px"><option value="big">大グループ（地区全体など。ほかの大グループには入りません）</option><option value="small">小グループ（丁目・班など）</option></select>
+<div id="pbox" style="display:none"><label>所属する大グループ(あとから選んでも変えてもOK)</label><select id="pa" style="width:100%;font:inherit;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 14px"><option value="">あとで選ぶ</option></select></div>
 <label>載せる人用の合言葉(半角の小文字英数字4文字以上)</label><input id="pw">
 <button id="go" type="button">登録する</button><div id="m"></div></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>`, String.raw`
 const $=i=>document.getElementById(i);
+$("kd").onchange=()=>{$("pbox").style.display=$("kd").value==="small"?"block":"none"};
 fetch("/api/bigs").then(r=>r.json()).then(d=>d.groups.forEach(g=>{const o=document.createElement("option");o.value=g.s;o.textContent=g.n+"（"+g.s+"）";$("pa").append(o)})).catch(()=>{});
-$("go").onclick=async()=>{const r=await fetch("/api/new",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({admin:$("ad").value,slug:$("sl").value.trim(),name:$("nm").value.trim(),parent:$("pa").value.trim(),pw:$("pw").value})}),d=await r.json().catch(()=>({}));
+$("go").onclick=async()=>{const r=await fetch("/api/new",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({admin:$("ad").value,slug:$("sl").value.trim(),name:$("nm").value.trim(),kind:$("kd").value,parent:$("kd").value==="small"?$("pa").value.trim():"",pw:$("pw").value})}),d=await r.json().catch(()=>({}));
 const m=$("m"),ok=r.ok&&d.ok;m.style.color=ok?"var(--g)":"var(--err)";m.textContent="";
 if(ok){const u=location.origin+"/g/"+d.slug;m.append("登録しました。");
 const w=document.createElement("div");w.style.cssText="color:var(--err);font-weight:bold;border:3px solid var(--err);border-radius:12px;padding:12px;margin:12px 0;white-space:pre-wrap";w.textContent="【必ずメモしてください】\nグループID: "+d.slug+"\n合言葉: "+$("pw").value+"\nこの画面を閉じると、合言葉は見られません。紙やスマホのメモに保存してください。";m.append(w);
@@ -590,14 +593,16 @@ async function apiNew(req, env) {
   if (!b.name || b.name.length > 40 || !b.pw || b.pw.length < 4) return json({ ok: false, message: "名前と、4文字以上の合言葉を入れてください。" }, 400);
   // 小グループとして登録する場合: つなげられない指定(自分自身・小グループ・小グループを持つグループ)はエラーにせず「選ばない」扱いにする
   // 大グループがまだ無くてもOK。あとから「載せる画面」で選べる
-  let parent = String(b.parent || "").trim();
+  const hasKids = (await groupList(env)).some(x => x.p === b.slug);
+  const kind = hasKids || b.kind === "big" ? "big" : b.kind === "small" ? "small" : "";
+  let parent = kind === "big" ? "" : String(b.parent || "").trim();
   if (parent) {
     const pg = await env.FILES.get("g:" + parent, "json");
-    if (parent === b.slug || !pg || pg.p || (await groupList(env)).some(x => x.p === b.slug)) parent = "";
+    if (parent === b.slug || !pg || pg.p || pg.k === "small" || (await groupList(env)).some(x => x.p === b.slug)) parent = "";
   }
-  await env.FILES.put("g:" + b.slug, JSON.stringify({ name: b.name, h: await sha(b.slug + ":" + b.pw), ...(parent ? { p: parent } : {}) }));
+  await env.FILES.put("g:" + b.slug, JSON.stringify({ name: b.name, h: await sha(b.slug + ":" + b.pw), ...(parent ? { p: parent } : {}), ...(kind ? { k: kind } : {}) }));
   const gl = await groupList(env), gi = gl.findIndex(x => x.s === b.slug);
-  const gent = { s: b.slug, n: b.name, ...(parent ? { p: parent } : {}) };
+  const gent = { s: b.slug, n: b.name, ...(parent ? { p: parent } : {}), ...(kind ? { k: kind } : {}) };
   if (gi < 0) gl.push(gent); else gl[gi] = gent;
   await env.FILES.put("gl", JSON.stringify(gl));
   const ks = await env.FILES.list({ prefix: "l:" + b.slug + ":" });
@@ -614,7 +619,7 @@ async function groupList(env) {
     let cursor;
     do {
       const r = await env.FILES.list({ prefix: "g:", cursor });
-      for (const k of r.keys) { const g = await env.FILES.get(k.name, "json"); if (g) gl.push({ s: k.name.slice(2), n: g.name, ...(g.p ? { p: g.p } : {}) }); }
+      for (const k of r.keys) { const g = await env.FILES.get(k.name, "json"); if (g) gl.push({ s: k.name.slice(2), n: g.name, ...(g.p ? { p: g.p } : {}), ...(g.k ? { k: g.k } : {}) }); }
       cursor = r.list_complete ? null : r.cursor;
     } while (cursor);
     await env.FILES.put("gl", JSON.stringify(gl));
