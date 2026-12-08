@@ -241,6 +241,38 @@ document.querySelectorAll(".read-btn").forEach(b => b.onclick = async () => {
 });
 loadReads();
 
+// 「ホーム画面に追加」の案内(開いたときに自動で表示。追加すると出なくなる)
+(() => {
+  const standalone = window.matchMedia("(display-mode: standalone)").matches || navigator.standalone;
+  if (standalone) return;
+  try { if (localStorage.getItem("a2hsHide") === "1") return; } catch (e) {}
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const box = document.createElement("div");
+  box.className = "c notice";
+  box.style.display = "none";
+  box.innerHTML = '<div class="t">ホーム画面に追加すると、すぐ開けます</div><div id="a2d" class="d" style="margin-top:6px"></div><button id="a2b" type="button" style="display:none">ホーム画面に追加する</button><button id="a2x" type="button" class="outline">もう表示しない</button>';
+  document.querySelector("h1").insertAdjacentElement("afterend", box);
+  const hide = () => { box.style.display = "none"; try { localStorage.setItem("a2hsHide", "1"); } catch (e) {} };
+  $("a2x").onclick = hide;
+  let ev = null;
+  if (isIOS) {
+    $("a2d").innerHTML = "画面下の<strong>「共有ボタン（□に↑）」</strong>を押して、<strong>「ホーム画面に追加」</strong>を選んでください。";
+    box.style.display = "block";
+  } else {
+    $("a2d").textContent = "ボタンを押すだけで、スマホの画面にアイコンができます。";
+    window.addEventListener("beforeinstallprompt", e => { e.preventDefault(); ev = e; box.style.display = "block"; $("a2b").style.display = "block"; });
+    $("a2b").onclick = async () => {
+      if (!ev) return;
+      ev.prompt();
+      const c = await ev.userChoice.catch(() => ({}));
+      ev = null;
+      if (c.outcome === "accepted") hide(); else box.style.display = "none";
+    };
+    window.addEventListener("appinstalled", hide);
+  }
+})();
+
 // Webプッシュ通知の案内と登録
 (async () => {
   if (!VKEY) return;
