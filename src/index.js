@@ -31,7 +31,21 @@ button:disabled{opacity:.5}
 input{width:100%;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 14px}
 #m{font-weight:bold;margin-top:12px;word-break:break-all}
 .readers{margin-top:12px;padding-top:10px;border-top:1px dashed var(--line);font-size:18px;color:var(--s)}
-.badge{display:inline-block;background:var(--g);color:#fff;font-size:16px;padding:2px 10px;border-radius:99px;margin-right:6px}`;
+.badge{display:inline-block;background:var(--g);color:#fff;font-size:16px;padding:2px 10px;border-radius:99px;margin-right:6px}
+.unread{background:#FBE9E9;border:2px solid #E9B4B4;border-radius:16px;padding:12px;margin-bottom:16px;color:#1E1E1E}
+.unread .hd{display:flex;align-items:center;justify-content:space-between;font-weight:bold;font-size:24px;margin:2px 4px 10px}
+.cnt{background:#E5352B;color:#fff;border-radius:99px;padding:2px 18px;font-size:22px}
+.rows{background:var(--card);border-radius:12px;overflow:hidden;margin-bottom:16px}
+.unread .rows{margin-bottom:0}
+.row{display:flex;align-items:center;gap:12px;padding:14px;border-top:1px solid var(--line);text-decoration:none;color:var(--ink)}
+.row:first-child{border-top:0}
+.row .ic{flex:none;width:44px;height:44px;display:flex;align-items:center;justify-content:center}
+.row .tx{flex:1;min-width:0}.row .tt{font-weight:bold;word-break:break-all;line-height:1.4}.row .dd{color:var(--s);font-size:18px}
+.row .ch{flex:none;color:var(--s);font-size:30px}
+.ok{flex:none;background:var(--sub);color:var(--g);border:1px solid var(--g);border-radius:99px;padding:4px 12px;font-size:17px;font-weight:bold}
+.bar{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}.bar .tl{font-weight:bold;font-size:26px}
+button.back{display:block;width:auto;background:none;color:var(--g);font-size:22px;padding:8px 4px;margin:0}
+@media(prefers-color-scheme:dark){.unread{background:#3A2323;border-color:#6B3B3B;color:#F2F2F2}}`;
 
 const page = (title, body, script = "", headExtra = "") => new Response(`<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/png" href="/icon.png"><link rel="apple-touch-icon" href="/icon.png">${headExtra}<title>${esc(title)}</title><style>${CSS}</style></head><body><main>${body}</main>${script ? `<script>${script}</script>` : ""}</body></html>`,
   { headers: { "content-type": "text/html; charset=utf-8" } });
@@ -158,20 +172,36 @@ async function feed(slug, g, env) {
 }
 const FN = /^[0-9a-f]{32}\.(pdf|jpg|png|doc|docx)$/;
 const filesOf = x => x.a || (x.n.endsWith(".txt") ? [] : [x.n]);
+const ICON = {
+  mega: '<svg viewBox="0 0 48 48" width="40" height="40" aria-hidden="true"><path d="M6 19h8l17-9v28l-17-9H6z" fill="#F29E38"/><rect x="9" y="29" width="6" height="11" rx="2" fill="#F29E38"/><path d="M37 18q5 6 0 12" stroke="#F29E38" stroke-width="3" fill="none" stroke-linecap="round"/></svg>',
+  shield: '<svg viewBox="0 0 48 48" width="40" height="40" aria-hidden="true"><path d="M24 4l15 5v13c0 10-7 17-15 21C16 39 9 32 9 22V9z" fill="#2F66D0"/><path d="M17 24l5 5 9-10" stroke="#fff" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  recycle: '<svg viewBox="0 0 48 48" width="40" height="40" aria-hidden="true"><g stroke="#3F73D9" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M9 24a15 15 0 0 1 26-10"/><path d="M37 5v10H27"/><path d="M39 24a15 15 0 0 1-26 10"/><path d="M11 43V33h10"/></g></svg>'
+};
+const rowIcon = t => /防犯|パトロール|防災|見守り|安全/.test(t) ? ICON.shield : /ごみ|ゴミ|資源|回収/.test(t) ? ICON.recycle : ICON.mega;
 const bodyHtml = x => x.b ? `<div style="margin:10px 0;word-break:break-word">${esc(x.b).replace(/\n/g, "<br>")}</div>` : "";
 async function view(slug, env) {
   const g = await env.FILES.get("g:" + slug, "json");
   if (!g) return notFound();
   const idx = await feed(slug, g, env);
   const kids = (await groupList(env)).filter(x => x.p === slug);
-  const items = idx.map(x => `<div class="c"><div class="d">${x.on ? `<span class="badge">${esc(x.on)}より</span>` : ""}${esc(x.d)}</div><div class="t">${esc(x.t)}</div>`
+  // 詳細カード(一覧の行を押すと開く)と、一覧の行(未確認/過去に振り分ける)
+  const cards = idx.map(x => `<div class="c post" data-id="${x.n}" style="display:none"><div class="d">${x.on ? `<span class="badge">${esc(x.on)}より</span>` : ""}${esc(x.d)}</div><div class="t">${esc(x.t)}</div>`
     + bodyHtml(x)
     + filesOf(x).map((f, i, a) => (/jpg|png/.test(f) ? `<a href="/f/${f}"><img loading="lazy" src="/f/${f}" alt="${esc(x.t)}"></a>` : "")
       + `<a class="b" href="/f/${f}">${a.length > 1 ? (i + 1) + "つ目の" : ""}${LABEL[f.split(".")[1]]}を開く</a>`).join("")
-    + `<button type="button" class="outline read-btn" data-id="${x.n}">見ました（確認）</button></div>`).join("") || `<div class="c">まだ回覧はありません。</div>`;
+    + `<button type="button" class="outline read-btn" data-id="${x.n}">見ました（確認）</button></div>`).join("");
+  const rows = idx.map(x => `<a class="row" data-id="${x.n}" href="#p=${x.n}"><span class="ic">${rowIcon(x.t)}</span><span class="ok" style="display:none">✓ 確認済み</span><div class="tx"><div class="tt">${esc(x.t)}</div><div class="dd">${x.on ? esc(x.on) + "より　" : ""}${esc(x.d)}</div></div><span class="ch">›</span></a>`).join("");
+  const homeList = `<div class="unread" id="unreadBox" style="display:none"><div class="hd"><span>未確認のお知らせ</span><span class="cnt" id="cnt"></span></div><div class="rows" id="unreadList"></div></div>
+  <div class="c notice" id="allDone" style="display:none"><div class="t" id="allDoneTx"></div></div>
+  <button type="button" class="outline" id="pastBtn" style="display:none">過去の回覧板を見る</button>`;
 
   const kidsBox = kids.length ? `<div class="c"><div class="t">この大グループの小グループ</div>${kids.map(k => `<a class="b" href="/g/${k.s}">${esc(k.n)}</a>`).join("")}</div>` : "";
   const topBox = `
+  <div class="c" id="pushBox" style="display:none">
+    <div class="t">新しい回覧板のお知らせ（通知）</div>
+    <div id="pushDesc" class="d">回覧が載ったときにスマホへ通知します。</div>
+    <button type="button" id="pushBtn">通知を受け取る</button>
+  </div>
   <div class="c notice" id="nameBox">
     <div id="nameEdit">
       <div class="t">はじめに「お名前」を入れてください</div>
@@ -182,11 +212,6 @@ async function view(slug, env) {
     <div id="nameShow" style="display:none">
       <div>お名前：<strong id="dispName"></strong> <button type="button" class="outline sm" id="editNameBtn">変更</button></div>
     </div>
-  </div>
-  <div class="c" id="pushBox" style="display:none">
-    <div class="t">新しい回覧板のお知らせ（通知）</div>
-    <div id="pushDesc" class="d">回覧が載ったときにスマホへ通知します。</div>
-    <button type="button" id="pushBtn">通知を受け取る</button>
   </div>`;
 
   const script = String.raw`
@@ -207,10 +232,52 @@ $("saveName").onclick = () => {
 $("editNameBtn").onclick = () => { $("nameEdit").style.display="block"; $("nameShow").style.display="none"; };
 renderName();
 
+// 未確認 / 過去の回覧板の一覧と、画面の切り替え(ホーム → 過去の回覧板 / 詳細)
+const ROWS = [...document.querySelectorAll(".row")];
+let MINE = {}, listHash = "";
+function renderLists() {
+  const un = $("unreadList"), pa = $("pastList");
+  un.innerHTML = ""; pa.innerHTML = "";
+  let n = 0;
+  ROWS.forEach(row => {
+    const done = !!MINE[row.dataset.id];
+    row.querySelector(".ok").style.display = done ? "" : "none";
+    row.querySelector(".ic").style.display = done ? "none" : "";
+    (done ? pa : un).append(row);
+    if (!done) n++;
+  });
+  const past = ROWS.length - n;
+  $("cnt").textContent = n + "件";
+  $("unreadBox").style.display = n ? "block" : "none";
+  $("allDone").style.display = n ? "none" : "block";
+  $("allDoneTx").textContent = ROWS.length ? "未確認のお知らせはありません。" : "まだ回覧はありません。";
+  $("pastBtn").style.display = past ? "block" : "none";
+  $("pastEmpty").style.display = past ? "none" : "block";
+}
+function route() {
+  const h = location.hash;
+  $("home").style.display = "none"; $("pastScr").style.display = "none"; $("detScr").style.display = "none";
+  document.querySelectorAll(".post").forEach(p => p.style.display = "none");
+  if (h.indexOf("#p=") === 0) {
+    const id = decodeURIComponent(h.slice(3));
+    const card = [...document.querySelectorAll(".post")].find(p => p.dataset.id === id);
+    if (card) { card.style.display = "block"; $("detScr").style.display = "block"; window.scrollTo(0, 0); return; }
+  }
+  if (h === "#past") { listHash = "#past"; $("pastScr").style.display = "block"; window.scrollTo(0, 0); return; }
+  listHash = ""; $("home").style.display = "block";
+}
+$("pastBtn").onclick = () => { location.hash = "past"; };
+$("pastBack").onclick = () => { location.hash = ""; };
+$("detBack").onclick = () => { location.hash = listHash; };
+window.addEventListener("hashchange", route);
+route();
+
 // 既読状況の読み込みと「見ました」ボタン
 async function loadReads() {
   const r = await fetch("/api/reads/" + S + "?uid=" + encodeURIComponent(uid)).then(x => x.json()).catch(() => ({}));
-  if (!r.ok) return;
+  if (!r.ok) { renderLists(); return; }
+  MINE = r.mine;
+  renderLists();
   document.querySelectorAll(".read-btn").forEach(b => {
     const info = r.mine[b.dataset.id];
     if (info) {
@@ -237,6 +304,8 @@ document.querySelectorAll(".read-btn").forEach(b => b.onclick = async () => {
   if (r.ok) {
     b.className = "done read-btn";
     b.textContent = "✓ 確認済み（" + r.name + " / " + r.at + "）";
+    MINE[b.dataset.id] = { name: r.name, at: r.at };
+    renderLists();
   } else alert(r.message || "記録できませんでした。");
 });
 loadReads();
@@ -316,7 +385,10 @@ loadReads();
   };
 })();`;
 
-  return page(g.name + "の回覧板", `<h1>${esc(g.name)}の回覧板</h1>${topBox}${kidsBox}${items}`, script, `<link rel="manifest" href="/g/${slug}/manifest.json">`);
+  return page(g.name + "の回覧板", `<div id="home"><h1>${esc(g.name)}の回覧板</h1>${topBox}${kidsBox}${homeList}</div>
+<div id="pastScr" style="display:none"><div class="bar"><button type="button" class="back" id="pastBack">‹ 戻る</button><div class="tl">過去の回覧板</div><span style="width:72px"></span></div><div class="rows" id="pastList"></div><div class="c" id="pastEmpty" style="display:none">過去の回覧板はまだありません。</div></div>
+<div id="detScr" style="display:none"><div class="bar"><button type="button" class="back" id="detBack">‹ 戻る</button><div class="tl">回覧板</div><span style="width:72px"></span></div>${cards}</div>
+<div id="rowPool" style="display:none">${rows}</div>`, script, `<link rel="manifest" href="/g/${slug}/manifest.json">`);
 }
 
 // ---- 載せる画面(役員用：誰が見たか一覧つき) ----
