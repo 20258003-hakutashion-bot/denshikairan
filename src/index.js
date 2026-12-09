@@ -45,15 +45,7 @@ input{width:100%;padding:12px;border:2px solid var(--line);border-radius:12px;ba
 .ok{flex:none;background:var(--sub);color:var(--g);border:1px solid var(--g);border-radius:99px;padding:4px 12px;font-size:17px;font-weight:bold}
 .bar{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}.bar .tl{font-weight:bold;font-size:26px}
 button.back{display:block;width:auto;background:none;color:var(--g);font-size:22px;padding:8px 4px;margin:0}
-@media(prefers-color-scheme:dark){.unread{background:#3A2323;border-color:#6B3B3B;color:#F2F2F2}}
-details.rd-d summary{cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--sub);border:2px solid var(--g);border-radius:14px;color:var(--g);font-weight:bold;font-size:20px;padding:12px 16px}
-details.rd-d summary::-webkit-details-marker{display:none}
-details.rd-d summary::after{content:"▼"}
-details.rd-d[open] summary::after{content:"▲"}
-table.rd{width:100%;border-collapse:collapse;margin-top:12px;font-size:19px;color:var(--ink)}
-table.rd th,table.rd td{border:1px solid var(--line);padding:8px 12px;text-align:left;word-break:break-all}
-table.rd th{background:var(--sub)}
-table.rd tr.gh td{background:var(--sub);font-weight:bold}`;
+@media(prefers-color-scheme:dark){.unread{background:#3A2323;border-color:#6B3B3B;color:#F2F2F2}}`;
 
 const page = (title, body, script = "", headExtra = "") => new Response(`<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/png" href="/icon.png"><link rel="apple-touch-icon" href="/icon.png">${headExtra}<title>${esc(title)}</title><style>${CSS}</style></head><body><main>${body}</main>${script ? `<script>${script}</script>` : ""}</body></html>`,
   { headers: { "content-type": "text/html; charset=utf-8" } });
@@ -166,9 +158,46 @@ const needLogin = () => json({ ok: false, message: "ログインし直してく�
 // ---- 見る画面(住民用：通知登録＋「見ました」機能つき) ----
 // ---- 階層(大グループ→小グループ) ----
 // 小グループの g レコードに p(大グループのID)が入る。大グループの投稿は、小グループの画面で「閲覧時に」合成する(後から加入した小グループにも見える)
-// 既読キー: 自分のグループの投稿は r:グループ:ID、大グループの投稿を小グループの人が見た記録は r:大グループ:ID:小グループ(書き込みの衝突を避けるため小グループごとに分ける)
-const rkey = (owner, id, viewer) => owner === viewer ? `r:${owner}:${id}` : `r:${owner}:${id}:${viewer}`;
-const readKeys = (owner, id, kids) => [`r:${owner}:${id}`, ...kids.map(k => rkey(owner, id, k.s))];
+// ---- 「見ました」の記録(D1: 1人1行) ----
+// reads(owner=投稿したグループ, post=回覧板ID, viewer=見た人のグループ, uid=端末ID)。同じ回覧板に何百人が同時に押しても、記録が消えない
+// 最初に使うときに、表は自動で作る(env.DB に D1 をつなぐだけでよい)
+let DB_READY = false;
+async function db(env) {
+  if (!env.DB) throw new Error("D1(DB)が設定されていません");
+  if (!DB_READY) {
+    await env.DB.batch([
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS reads (owner TEXT NOT NULL, post TEXT NOT NULL, viewer TEXT NOT NULL, uid TEXT NOT NULL, name TEXT NOT NULL, at TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (owner, post, viewer, uid))"),
+      env.DB.prepare("CREATE INDEX IF NOT EXISTS reads_by_uid ON reads (viewer, uid)")
+    ]);
+    DB_READY = true;
+  }
+  return env.DB;
+}
+const NAMES_N = 20; // 名前まで出すのは新しい回覧板の NAMES_N 件まで(人数は全件)
+const chunk = (a, n) => { const r = []; for (let i = 0; i < a.length; i += n) r.push(a.slice(i, i + n)); return r; };
+// 確認状況: out[回覧板ID][グループ] = { n: 人数, rs: [{name, at}] (名前を出さない回覧板は null) }
+async function readSummary(env, owner, ids, viewers, onlyViewer) {
+  const out = {};
+  for (const id of ids) { out[id] = {}; for (const v of viewers) out[id][v] = { n: 0, rs: null }; }
+  if (!ids.length) return out;
+  const d = await db(env);
+  const vf = onlyViewer ? " AND viewer = ?" : "";
+  const base = onlyViewer ? [owner, onlyViewer] : [owner];
+  for (const part of chunk(ids, 80)) {
+    const r = await d.prepare("SELECT post, viewer, COUNT(*) AS n FROM reads WHERE owner = ?" + vf + " AND post IN (" + part.map(() => "?").join(",") + ") GROUP BY post, viewer").bind(...base, ...part).all();
+    for (const x of r.results) if (out[x.post] && out[x.post][x.viewer]) out[x.post][x.viewer].n = x.n;
+  }
+  const top = ids.slice(0, NAMES_N);
+  for (const id of top) for (const v of viewers) out[id][v].rs = [];
+  const r = await d.prepare("SELECT post, viewer, name, at FROM reads WHERE owner = ?" + vf + " AND post IN (" + top.map(() => "?").join(",") + ") ORDER BY ts").bind(...base, ...top).all();
+  for (const x of r.results) if (out[x.post] && out[x.post][x.viewer] && out[x.post][x.viewer].rs) out[x.post][x.viewer].rs.push({ name: x.name, at: x.at });
+  return out;
+}
+async function dropReads(env, owner, ids) {
+  if (!env.DB || !ids.length) return;
+  const d = await db(env);
+  await d.batch(ids.map(id => d.prepare("DELETE FROM reads WHERE owner = ? AND post = ?").bind(owner, id)));
+}
 const PARENT_SHOW = 50, DETAIL = 30;
 async function feed(slug, g, env) {
   const own = (await env.FILES.get("i:" + slug, "json") || []).map(x => ({ ...x, o: slug }));
@@ -400,16 +429,6 @@ loadReads();
 }
 
 // ---- 載せる画面(役員用：誰が見たか一覧つき) ----
-const fmtAt = a => String(a).replace(/^(\d+)\/(\d+)\s*/, "$1月$2日 ");
-// 確認した人の表。groups: [{ n: グループ名(1つだけなら空), rs: [{ name, at }] }]
-const readTable = groups => {
-  const total = groups.reduce((n, g) => n + g.rs.length, 0);
-  if (!total) return `<span class="badge">確認済み 0人</span> まだ確認した人はいません`;
-  const multi = groups.length > 1;
-  const rows = groups.map(g => (multi ? `<tr class="gh"><td colspan="2">${esc(g.n)}(${g.rs.length}人)</td></tr>` : "")
-    + g.rs.map(r => `<tr><td>${esc(r.name)}</td><td>${esc(fmtAt(r.at))}</td></tr>`).join("")).join("");
-  return `<details class="rd-d"><summary>確認済み ${total}人(タップで表を見る)</summary><table class="rd"><tr><th>名前</th><th>確認した日時</th></tr>${rows}</table></details>`;
-};
 async function postPage(slug, env, ok, req) {
   const g = await session(req, env, slug);
   if (!g) return Response.redirect(new URL(req.url).origin + "/login?g=" + slug, 302);
@@ -421,14 +440,24 @@ async function postPage(slug, env, ok, req) {
   const order = [slug, ...kids.map(k => k.s)];
   const subLists = await Promise.all(order.map(s => env.FILES.get("p:" + s, "json")));
   const subCount = new Set(subLists.flatMap(l => (l || []).map(x => x.endpoint))).size;
-  // 小グループが多いと読み込みが増えるので、内訳つきの集計は新しい DETAIL 件まで
-  const readsBy = await Promise.all(idx.map((x, i) => (kids.length && i >= DETAIL) ? null
-    : Promise.all(order.map(s => env.FILES.get(rkey(slug, x.n, s), "json")))));
-  const readers = lists => lists
-    ? readTable(order.map((s, i) => ({ n: gname[s] || s, rs: lists[i] || [] })))
-    : `<div class="d">古い回覧のため、小グループごとの集計は省略しています。</div>`;
+  // 大グループは小グループ分が多いので、内訳つきの集計は新しい DETAIL 件まで
+  const detailIds = idx.slice(0, kids.length ? DETAIL : idx.length).map(x => x.n);
+  const sum = await readSummary(env, slug, detailIds, order);
+  const fmtR = r => `${esc(r.name)}<span style="font-size:15px">(${esc(r.at)})</span>`;
+  const readers = id => {
+    if (!sum[id]) return `<div class="d">古い回覧のため、小グループごとの集計は省略しています。</div>`;
+    const cells = order.map(s => sum[id][s]);
+    const total = cells.reduce((n, c) => n + c.n, 0);
+    const head = `<span class="badge">確認済み ${total}人</span>`;
+    const names = c => c.rs && c.rs.length ? c.rs.map(fmtR).join("、") : "";
+    if (order.length === 1) {
+      const c = cells[0];
+      return head + `<div style="margin-top:6px">${!c.n ? "まだ確認した人はいません" : c.rs ? names(c) : `<span class="d">名前の表示は新しい${NAMES_N}件までです。</span>`}</div>`;
+    }
+    return head + order.map((s, i) => { const c = cells[i]; return `<div style="margin-top:6px"><strong>${esc(gname[s] || s)}</strong>(${c.n}人)${names(c) ? ": " + names(c) : ""}</div>`; }).join("");
+  };
   const list = idx.map((x, i) => `<div class="c"><div class="d">${esc(x.d)}</div><div class="t">${esc(x.t)}</div>
-      ${bodyHtml(x)}<div class="readers">${readers(readsBy[i])}</div>
+      ${bodyHtml(x)}<div class="readers">${readers(x.n)}</div>
       <button class="r" data-id="${x.n}">この回覧板を削除</button></div>`).join("");
 
   // 小グループの役員用: 大グループからの回覧と、自分のグループの確認状況
@@ -442,10 +471,11 @@ async function postPage(slug, env, ok, req) {
   if (g.p) {
     const pg = await env.FILES.get("g:" + g.p, "json");
     const pidx = pg ? (await env.FILES.get("i:" + g.p, "json") || []).slice(0, DETAIL) : [];
-    const pr = await Promise.all(pidx.map(x => env.FILES.get(rkey(g.p, x.n, slug), "json")));
-    if (pidx.length) inherited = `<h1 style="font-size:26px;margin-top:32px">大グループ(${esc(pg.name)})からの回覧・確認状況</h1>` + pidx.map((x, i) => {
-      const rs = pr[i] || [];
-      return `<div class="c"><div class="d"><span class="badge">${esc(pg.name)}より</span>${esc(x.d)}</div><div class="t">${esc(x.t)}</div>${bodyHtml(x)}<div class="readers">${readTable([{ n: "", rs }])}</div></div>`;
+    const psum = await readSummary(env, g.p, pidx.map(x => x.n), [slug], slug);
+    const fmt1 = r => `${esc(r.name)}<span style="font-size:15px">(${esc(r.at)})</span>`;
+    if (pidx.length) inherited = `<h1 style="font-size:26px;margin-top:32px">大グループ(${esc(pg.name)})からの回覧・確認状況</h1>` + pidx.map(x => {
+      const c = psum[x.n][slug], rs = c.rs || [];
+      return `<div class="c"><div class="d"><span class="badge">${esc(pg.name)}より</span>${esc(x.d)}</div><div class="t">${esc(x.t)}</div>${bodyHtml(x)}<div class="readers"><span class="badge">確認済み ${c.n}人</span><div style="margin-top:6px">${!c.n ? "まだ確認した人はいません" : rs.length ? rs.map(fmt1).join("、") : `<span class="d">名前の表示は新しい${NAMES_N}件までです。</span>`}</div></div></div>`;
     }).join("");
   }
 
@@ -524,7 +554,7 @@ async function apiPost(slug, req, env) {
   idx.unshift(entry);
   const old = idx.splice(KEEP);
   await env.FILES.put("i:" + slug, JSON.stringify(idx));
-  await Promise.all(old.flatMap(x => [...filesOf(x).map(f => env.FILES.delete("f:" + f)), ...readKeys(slug, x.n, kids).map(k => env.FILES.delete(k))]));
+  await Promise.all([...old.flatMap(x => filesOf(x).map(f => env.FILES.delete("f:" + f))), dropReads(env, slug, old.map(x => x.n))]);
 
   // 新しい投稿は1回だけ通知(大グループの投稿は、配下の小グループの登録者にも届ける)
   // 小グループ→大グループの順に送り、同じスマホが両方に登録していても1回だけ(小グループの画面を開く)
@@ -549,12 +579,11 @@ async function apiDel(slug, req, env) {
   if (!await session(req, env, slug)) return needLogin();
   const b = await req.json().catch(() => ({}));
   const idx = await env.FILES.get("i:" + slug, "json") || [];
-  const kids = (await groupList(env)).filter(x => x.p === slug);
   const ent = idx.find(x => x.n === b.id);
   if (ent) {
     await Promise.all([
       ...filesOf(ent).map(f => env.FILES.delete("f:" + f)),
-      ...readKeys(slug, b.id, kids).map(k => env.FILES.delete(k)),
+      dropReads(env, slug, [b.id]),
       env.FILES.put("i:" + slug, JSON.stringify(idx.filter(x => x.n !== b.id)))
     ]);
   }
@@ -586,12 +615,11 @@ async function apiRead(slug, req, env) {
   else if (g.p && (await env.FILES.get("i:" + g.p, "json") || []).some(x => x.n === id)) owner = g.p;
   if (!owner) return json({ ok: false, message: "回覧板が見つかりません。" }, 404);
 
-  const key = rkey(owner, id, slug);
-  const list = await env.FILES.get(key, "json") || [];
   const at = nowStr();
-  const next = list.filter(x => x.uid !== uid);
-  next.push({ uid, name, at });
-  await env.FILES.put(key, JSON.stringify(next));
+  const d = await db(env);
+  // 同じ端末がもう一度押したときは、名前と時刻を更新する
+  await d.prepare("INSERT INTO reads (owner, post, viewer, uid, name, at, ts) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (owner, post, viewer, uid) DO UPDATE SET name = excluded.name, at = excluded.at, ts = excluded.ts")
+    .bind(owner, id, slug, uid, name, at, Date.now()).run();
   return json({ ok: true, name, at });
 }
 
@@ -599,12 +627,9 @@ async function apiReads(slug, uid, env) {
   const g = await env.FILES.get("g:" + slug, "json");
   const mine = {};
   if (uid && g) {
-    const idx = await feed(slug, g, env);
-    const lists = await Promise.all(idx.map(x => env.FILES.get(rkey(x.o, x.n, slug), "json")));
-    idx.forEach((x, i) => {
-      const hit = (lists[i] || []).find(r => r.uid === uid);
-      if (hit) mine[x.n] = { name: hit.name, at: hit.at };
-    });
+    const d = await db(env);
+    const r = await d.prepare("SELECT post, name, at FROM reads WHERE viewer = ? AND uid = ?").bind(slug, uid).all();
+    for (const x of r.results) mine[x.post] = { name: x.name, at: x.at };
   }
   return json({ ok: true, mine });
 }
