@@ -45,7 +45,15 @@ input{width:100%;padding:12px;border:2px solid var(--line);border-radius:12px;ba
 .ok{flex:none;background:var(--sub);color:var(--g);border:1px solid var(--g);border-radius:99px;padding:4px 12px;font-size:17px;font-weight:bold}
 .bar{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}.bar .tl{font-weight:bold;font-size:26px}
 button.back{display:block;width:auto;background:none;color:var(--g);font-size:22px;padding:8px 4px;margin:0}
-@media(prefers-color-scheme:dark){.unread{background:#3A2323;border-color:#6B3B3B;color:#F2F2F2}}`;
+@media(prefers-color-scheme:dark){.unread{background:#3A2323;border-color:#6B3B3B;color:#F2F2F2}}
+details.rd-d summary{cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--sub);border:2px solid var(--g);border-radius:14px;color:var(--g);font-weight:bold;font-size:20px;padding:12px 16px}
+details.rd-d summary::-webkit-details-marker{display:none}
+details.rd-d summary::after{content:"▼"}
+details.rd-d[open] summary::after{content:"▲"}
+table.rd{width:100%;border-collapse:collapse;margin-top:12px;font-size:19px;color:var(--ink)}
+table.rd th,table.rd td{border:1px solid var(--line);padding:8px 12px;text-align:left;word-break:break-all}
+table.rd th{background:var(--sub)}
+table.rd tr.gh td{background:var(--sub);font-weight:bold}`;
 
 const page = (title, body, script = "", headExtra = "") => new Response(`<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/png" href="/icon.png"><link rel="apple-touch-icon" href="/icon.png">${headExtra}<title>${esc(title)}</title><style>${CSS}</style></head><body><main>${body}</main>${script ? `<script>${script}</script>` : ""}</body></html>`,
   { headers: { "content-type": "text/html; charset=utf-8" } });
@@ -392,6 +400,16 @@ loadReads();
 }
 
 // ---- 載せる画面(役員用：誰が見たか一覧つき) ----
+const fmtAt = a => String(a).replace(/^(\d+)\/(\d+)\s*/, "$1月$2日 ");
+// 確認した人の表。groups: [{ n: グループ名(1つだけなら空), rs: [{ name, at }] }]
+const readTable = groups => {
+  const total = groups.reduce((n, g) => n + g.rs.length, 0);
+  if (!total) return `<span class="badge">確認済み 0人</span> まだ確認した人はいません`;
+  const multi = groups.length > 1;
+  const rows = groups.map(g => (multi ? `<tr class="gh"><td colspan="2">${esc(g.n)}(${g.rs.length}人)</td></tr>` : "")
+    + g.rs.map(r => `<tr><td>${esc(r.name)}</td><td>${esc(fmtAt(r.at))}</td></tr>`).join("")).join("");
+  return `<details class="rd-d"><summary>確認済み ${total}人(タップで表を見る)</summary><table class="rd"><tr><th>名前</th><th>確認した日時</th></tr>${rows}</table></details>`;
+};
 async function postPage(slug, env, ok, req) {
   const g = await session(req, env, slug);
   if (!g) return Response.redirect(new URL(req.url).origin + "/login?g=" + slug, 302);
@@ -406,14 +424,9 @@ async function postPage(slug, env, ok, req) {
   // 小グループが多いと読み込みが増えるので、内訳つきの集計は新しい DETAIL 件まで
   const readsBy = await Promise.all(idx.map((x, i) => (kids.length && i >= DETAIL) ? null
     : Promise.all(order.map(s => env.FILES.get(rkey(slug, x.n, s), "json")))));
-  const fmtR = r => `${esc(r.name)}<span style="font-size:15px">(${esc(r.at)})</span>`;
-  const readers = lists => {
-    if (!lists) return `<div class="d">古い回覧のため、小グループごとの集計は省略しています。</div>`;
-    const total = lists.reduce((n, l) => n + (l || []).length, 0);
-    const head = `<span class="badge">確認済み ${total}人</span>`;
-    if (order.length === 1) { const rs = lists[0] || []; return head + `<div style="margin-top:6px">${rs.length ? rs.map(fmtR).join("、") : "まだ確認した人はいません"}</div>`; }
-    return head + order.map((s, i) => { const rs = lists[i] || []; return `<div style="margin-top:6px"><strong>${esc(gname[s] || s)}</strong>(${rs.length}人)${rs.length ? ": " + rs.map(fmtR).join("、") : ""}</div>`; }).join("");
-  };
+  const readers = lists => lists
+    ? readTable(order.map((s, i) => ({ n: gname[s] || s, rs: lists[i] || [] })))
+    : `<div class="d">古い回覧のため、小グループごとの集計は省略しています。</div>`;
   const list = idx.map((x, i) => `<div class="c"><div class="d">${esc(x.d)}</div><div class="t">${esc(x.t)}</div>
       ${bodyHtml(x)}<div class="readers">${readers(readsBy[i])}</div>
       <button class="r" data-id="${x.n}">この回覧板を削除</button></div>`).join("");
@@ -430,10 +443,9 @@ async function postPage(slug, env, ok, req) {
     const pg = await env.FILES.get("g:" + g.p, "json");
     const pidx = pg ? (await env.FILES.get("i:" + g.p, "json") || []).slice(0, DETAIL) : [];
     const pr = await Promise.all(pidx.map(x => env.FILES.get(rkey(g.p, x.n, slug), "json")));
-    const fmt1 = r => `${esc(r.name)}<span style="font-size:15px">(${esc(r.at)})</span>`;
     if (pidx.length) inherited = `<h1 style="font-size:26px;margin-top:32px">大グループ(${esc(pg.name)})からの回覧・確認状況</h1>` + pidx.map((x, i) => {
       const rs = pr[i] || [];
-      return `<div class="c"><div class="d"><span class="badge">${esc(pg.name)}より</span>${esc(x.d)}</div><div class="t">${esc(x.t)}</div>${bodyHtml(x)}<div class="readers"><span class="badge">確認済み ${rs.length}人</span><div style="margin-top:6px">${rs.length ? rs.map(fmt1).join("、") : "まだ確認した人はいません"}</div></div></div>`;
+      return `<div class="c"><div class="d"><span class="badge">${esc(pg.name)}より</span>${esc(x.d)}</div><div class="t">${esc(x.t)}</div>${bodyHtml(x)}<div class="readers">${readTable([{ n: "", rs }])}</div></div>`;
     }).join("");
   }
 
