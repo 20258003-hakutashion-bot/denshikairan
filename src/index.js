@@ -67,7 +67,7 @@ const bufToB64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/
 const concat = (...a) => { const r = new Uint8Array(a.reduce((s, x) => s + x.length, 0)); let o = 0; for (const x of a) { r.set(x, o); o += x.length; } return r; };
 
 async function sendWebPush(sub, payload, env) {
-  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return false;
+  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) throw new Error("VAPID鍵が設定されていません");
   const pubBytes = b64uToBuf(env.VAPID_PUBLIC_KEY);
   const jwk = { kty: "EC", crv: "P-256", x: bufToB64u(pubBytes.slice(1, 33)), y: bufToB64u(pubBytes.slice(33, 65)), d: env.VAPID_PRIVATE_KEY };
   const vapidKey = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
@@ -156,6 +156,44 @@ async function session(req, env, slug) {
 const needLogin = () => json({ ok: false, message: "ログインし直してください。" }, 401);
 
 // ---- 見る画面(住民用：通知登録＋「見ました」機能つき) ----
+// ---- 通知の分割送信 ----
+// 投稿すると、送り先を PUSH_CHUNK 件ずつに分けて Queue に積む。Queue 側(queue 関数)が、順番に送る。
+// 数万人に一斉送信しても、1回の処理の上限(外部通信の回数・時間)に当たらない。Queue をつないでいないときは、その場で順番に送る。
+// 大グループの投稿で、同じスマホが「大グループ」と「小グループ」の両方に登録していても、1回だけ送る。
+const PUSH_CHUNK = 200;
+async function enqueuePush(env, ctx, { slug, kids, title, body }) {
+  const d = await db(env);
+  const targets = [slug, ...kids.map(k => k.s)].slice(0, 90);
+  const ex = kids.map(k => k.s).slice(0, 80);
+  // 送り先を endpoint 順に並べて、PUSH_CHUNK 件おきの区切りを取る
+  const r = await d.prepare("SELECT slug, endpoint FROM (SELECT slug, endpoint, ROW_NUMBER() OVER (PARTITION BY slug ORDER BY endpoint) AS rn FROM push_subs WHERE slug IN (" + targets.map(() => "?").join(",") + ")) WHERE (rn - 1) % ? = 0 ORDER BY slug, endpoint")
+    .bind(...targets, PUSH_CHUNK).all();
+  const by = {};
+  for (const x of r.results) (by[x.slug] = by[x.slug] || []).push(x.endpoint);
+  const msgs = [];
+  for (const s of Object.keys(by)) by[s].forEach((lo, i) => msgs.push({ s, lo, hi: by[s][i + 1] === undefined ? null : by[s][i + 1], ex: s === slug ? ex : [], t: title, b: body, u: "/g/" + s }));
+  if (!msgs.length) return;
+  if (env.PUSH_QUEUE) { for (const part of chunk(msgs, 50)) await env.PUSH_QUEUE.sendBatch(part.map(m => ({ body: m }))); return; }
+  const run = async () => { for (const m of msgs) await pushChunk(env, m).catch(e => console.error(e)); };
+  if (ctx && ctx.waitUntil) ctx.waitUntil(run()); else await run();
+}
+async function pushChunk(env, m) {
+  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) throw new Error("VAPID鍵が設定されていません");
+  const d = await db(env);
+  const ex = (m.ex || []).slice(0, 80);
+  const sql = "SELECT endpoint, p256dh, auth FROM push_subs WHERE slug = ? AND endpoint >= ?" + (m.hi !== null ? " AND endpoint < ?" : "")
+    + (ex.length ? " AND NOT EXISTS (SELECT 1 FROM push_subs k WHERE k.endpoint = push_subs.endpoint AND k.slug IN (" + ex.map(() => "?").join(",") + "))" : "");
+  const rows = (await d.prepare(sql).bind(m.s, m.lo, ...(m.hi !== null ? [m.hi] : []), ...ex).all()).results;
+  const payload = JSON.stringify({ title: m.t, body: m.b, url: m.u });
+  const dead = [];
+  for (const part of chunk(rows, 10)) {
+    const res = await Promise.all(part.map(x => sendWebPush({ endpoint: x.endpoint, keys: { p256dh: x.p256dh, auth: x.auth } }, payload, env).catch(() => true)));
+    part.forEach((x, i) => { if (!res[i]) dead.push(x.endpoint); });
+  }
+  // 配信先が「もう無い」(404/410)と返した購読だけを消す
+  for (const part of chunk(dead, 50)) await d.prepare("DELETE FROM push_subs WHERE slug = ? AND endpoint IN (" + part.map(() => "?").join(",") + ")").bind(m.s, ...part).run();
+}
+
 // ---- 階層(大グループ→小グループ) ----
 // 小グループの g レコードに p(大グループのID)が入る。大グループの投稿は、小グループの画面で「閲覧時に」合成する(後から加入した小グループにも見える)
 // ---- 「見ました」の記録(D1: 1人1行) ----
@@ -167,7 +205,9 @@ async function db(env) {
   if (!DB_READY) {
     await env.DB.batch([
       env.DB.prepare("CREATE TABLE IF NOT EXISTS reads (owner TEXT NOT NULL, post TEXT NOT NULL, viewer TEXT NOT NULL, uid TEXT NOT NULL, name TEXT NOT NULL, at TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (owner, post, viewer, uid))"),
-      env.DB.prepare("CREATE INDEX IF NOT EXISTS reads_by_uid ON reads (viewer, uid)")
+      env.DB.prepare("CREATE INDEX IF NOT EXISTS reads_by_uid ON reads (viewer, uid)"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS push_subs (slug TEXT NOT NULL, endpoint TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (slug, endpoint))"),
+      env.DB.prepare("CREATE INDEX IF NOT EXISTS push_by_endpoint ON push_subs (endpoint)")
     ]);
     DB_READY = true;
   }
@@ -401,6 +441,11 @@ loadReads();
     $("pushDesc").textContent = "このスマホに新しい回覧板の通知が届きます。";
     $("pushBtn").className = "done";
     $("pushBtn").textContent = "✓ 通知はオンになっています";
+    try {
+      const k = "subSync:" + S, t = Number(localStorage.getItem(k)) || 0;
+      if (Date.now() - t > 604800000) fetch("/api/sub/" + S, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(cur) })
+        .then(r => { if (r.ok) localStorage.setItem(k, String(Date.now())); }).catch(() => {});
+    } catch (e) {}
   }
   $("pushBtn").onclick = async () => {
     $("pushBtn").disabled = true;
@@ -438,8 +483,8 @@ async function postPage(slug, env, ok, req) {
   gname[slug] = g.name;
   const idx = await env.FILES.get("i:" + slug, "json") || [];
   const order = [slug, ...kids.map(k => k.s)];
-  const subLists = await Promise.all(order.map(s => env.FILES.get("p:" + s, "json")));
-  const subCount = new Set(subLists.flatMap(l => (l || []).map(x => x.endpoint))).size;
+  const subIn = order.slice(0, 90);
+  const subCount = (await (await db(env)).prepare("SELECT COUNT(DISTINCT endpoint) AS n FROM push_subs WHERE slug IN (" + subIn.map(() => "?").join(",") + ")").bind(...subIn).all()).results[0].n;
   // 大グループは小グループ分が多いので、内訳つきの集計は新しい DETAIL 件まで
   const detailIds = idx.slice(0, kids.length ? DETAIL : idx.length).map(x => x.n);
   const sum = await readSummary(env, slug, detailIds, order);
@@ -534,7 +579,7 @@ async function apiUpload(slug, req, env) {
   await env.FILES.put("f:" + n, buf, { metadata: { s: slug } });
   return json({ ok: true, n });
 }
-async function apiPost(slug, req, env) {
+async function apiPost(slug, req, env, ctx) {
   const g = await session(req, env, slug);
   if (!g) return needLogin();
   const b = await req.json().catch(() => ({}));
@@ -556,21 +601,8 @@ async function apiPost(slug, req, env) {
   await env.FILES.put("i:" + slug, JSON.stringify(idx));
   await Promise.all([...old.flatMap(x => filesOf(x).map(f => env.FILES.delete("f:" + f))), dropReads(env, slug, old.map(x => x.n))]);
 
-  // 新しい投稿は1回だけ通知(大グループの投稿は、配下の小グループの登録者にも届ける)
-  // 小グループ→大グループの順に送り、同じスマホが両方に登録していても1回だけ(小グループの画面を開く)
-  {
-    const seen = new Set();
-    for (const s of [...kids.map(k => k.s), slug]) {
-      const subs = await env.FILES.get("p:" + s, "json") || [];
-      const todo = subs.filter(x => !seen.has(x.endpoint));
-      todo.forEach(x => seen.add(x.endpoint));
-      if (!todo.length) continue;
-      const payload = JSON.stringify({ title: `${g.name}の回覧板`, body: `新しい回覧「${entry.t}」が届きました`, url: `/g/${s}` });
-      const results = await Promise.all(todo.map(x => sendWebPush(x, payload, env).catch(() => true)));
-      const dead = new Set(todo.filter((_, i) => !results[i]).map(x => x.endpoint));
-      if (dead.size) await env.FILES.put("p:" + s, JSON.stringify(subs.filter(x => !dead.has(x.endpoint))));
-    }
-  }
+  // 新しい投稿を通知する(大グループの投稿は、配下の小グループの登録者にも届く)。失敗しても投稿は残す
+  try { await enqueuePush(env, ctx, { slug, kids, title: `${g.name}の回覧板`, body: `新しい回覧「${entry.t}」が届きました` }); } catch (e) { console.error(e); }
   return json({ ok: true });
 }
 
@@ -596,10 +628,9 @@ async function apiSub(slug, req, env) {
   if (!g) return json({ ok: false }, 404);
   const sub = await req.json().catch(() => null);
   if (!sub || !sub.endpoint || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) return json({ ok: false }, 400);
-  const subs = await env.FILES.get("p:" + slug, "json") || [];
-  const next = subs.filter(s => s.endpoint !== sub.endpoint);
-  next.push({ endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } });
-  await env.FILES.put("p:" + slug, JSON.stringify(next));
+  const d = await db(env);
+  await d.prepare("INSERT INTO push_subs (slug, endpoint, p256dh, auth, ts) VALUES (?, ?, ?, ?, ?) ON CONFLICT (slug, endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, ts = excluded.ts")
+    .bind(slug, sub.endpoint, sub.keys.p256dh, sub.keys.auth, Date.now()).run();
   return json({ ok: true });
 }
 
@@ -791,7 +822,7 @@ const ICON_B64 = "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAMAAABlApw1AAABgFBMVEXg3uASm/
 const icon = () => new Response(Uint8Array.from(atob(ICON_B64), c => c.charCodeAt(0)), { headers: { "content-type": "image/png", "cache-control": "public, max-age=86400" } });
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const u = new URL(req.url), p = u.pathname, post = req.method === "POST";
     try {
       let r;
@@ -809,7 +840,7 @@ export default {
       if ((r = new RegExp(`^/g/(${SLUG})/manifest\\.json$`).exec(p))) return manifest(r[1], env);
       if ((r = new RegExp(`^/g/(${SLUG})/post/?$`).exec(p))) return postPage(r[1], env, u.searchParams.has("ok"), req);
       if (post && (r = new RegExp(`^/api/upload/(${SLUG})$`).exec(p))) return apiUpload(r[1], req, env);
-      if (post && (r = new RegExp(`^/api/post/(${SLUG})$`).exec(p))) return apiPost(r[1], req, env);
+      if (post && (r = new RegExp(`^/api/post/(${SLUG})$`).exec(p))) return apiPost(r[1], req, env, ctx);
       if (post && (r = new RegExp(`^/api/del/(${SLUG})$`).exec(p))) return apiDel(r[1], req, env);
       if (post && (r = new RegExp(`^/api/sub/(${SLUG})$`).exec(p))) return apiSub(r[1], req, env);
       if (post && (r = new RegExp(`^/api/parent/(${SLUG})$`).exec(p))) return apiParent(r[1], req, env);
@@ -821,5 +852,12 @@ export default {
       return json({ ok: false, message: "うまくいきませんでした。もう一度ためしてください。" }, 500);
     }
     return notFound();
+  },
+  // Queue から呼ばれる: 積まれた送り先のかたまりを、順番に送る
+  async queue(batch, env) {
+    for (const msg of batch.messages) {
+      try { await pushChunk(env, msg.body); msg.ack(); }
+      catch (e) { console.error(e); msg.retry({ delaySeconds: 30 }); }
+    }
   },
 };
