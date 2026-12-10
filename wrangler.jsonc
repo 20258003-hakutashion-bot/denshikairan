@@ -9,5 +9,20 @@
       "id": "f64bac8ec4024815965dc641dd0e3fda"
     }
   ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "kairanban-db",
+      "database_id": "38dcb712-c767-42ab-b103-c4ba9b02a547"
+    }
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "PUSH_QUEUE", "queue": "kairan-push" }
+    ],
+    "consumers": [
+      { "queue": "kairan-push", "max_batch_size": 1 }
+    ]
+  },
   "observability": { "enabled": true }
 }
