@@ -814,7 +814,7 @@ function bulkPlan(rows, gl) {
   const have = new Map(gl.map(x => [x.s, x])), seen = new Set(), re = new RegExp(`^${SLUG}$`);
   const out = rows.map((r, i) => {
     r = r || {};
-    const o = { i, slug: nf(r.slug).toLowerCase(), name: String(r.name ?? "").trim(), pw: nf(r.pw), parent: nf(r.parent).toLowerCase(), st: "new" };
+    const o = { i, slug: nf(r.slug).toLowerCase(), name: String(r.name ?? "").trim(), pw: nf(r.pw).toLowerCase(), parent: nf(r.parent).toLowerCase(), st: "new" };
     const kd = KINDS[nf(r.kind).toLowerCase()];
     if (!re.test(o.slug)) return { ...o, st: "error", msg: "グループIDは半角の小文字英数字とハイフンで、2〜30文字にしてください。" };
     if (seen.has(o.slug)) return { ...o, st: "error", msg: "同じグループIDが、貼り付けた一覧の中に2回あります。" };
@@ -822,7 +822,7 @@ function bulkPlan(rows, gl) {
     if (have.has(o.slug)) return { ...o, st: "exists", msg: "すでに登録されているので、飛ばします。" };
     if (!o.name || o.name.length > 40) return { ...o, st: "error", msg: "名前は1〜40文字にしてください。" };
     if (kd === undefined) return { ...o, st: "error", msg: "種類は「大」か「小」を入れるか、空欄にしてください。" };
-    if (o.pw && o.pw.length < 4) return { ...o, st: "error", msg: "合言葉は4文字以上にしてください。(空欄なら自動で作ります)" };
+    if (o.pw && !/^[a-z0-9]{4,30}$/.test(o.pw)) return { ...o, st: "error", msg: "合言葉は半角の英数字で、4〜30文字にしてください。(空欄なら自動で作ります)" };
     return { ...o, k: kd };
   });
   const news = out.filter(o => o.st === "new"), bySlug = new Map(news.map(o => [o.slug, o]));
@@ -861,65 +861,114 @@ async function apiBulk(req, env) {
   return nostore({ ok: true, ...sum, rows: plan.map(x => ({ ...view(x), ...(x.st === "new" ? { pw: x.pw } : {}) })) });
 }
 
-const bulkPage = () => page("グループをまとめて登録", `<h1>グループをまとめて登録</h1><div style="color:var(--err);font-weight:bold;border:3px solid var(--err);border-radius:12px;padding:12px;margin-bottom:16px">【大事】合言葉は、登録したあとに、あとから確認することができません。登録が終わったら、必ず「CSVを保存」してください。</div><div class="c">
-<label>管理用の合言葉</label><input id="ad" type="password">
-<label>グループの一覧(Excelやスプレッドシートから、コピーして貼り付けてください)</label>
-<textarea id="tx" rows="10" style="width:100%;font:inherit;font-size:18px;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 10px" placeholder="例:&#10;kikusui,菊水地区,大,,&#10;1-1,1条1丁目,小,kikusui,&#10;1-2,1条2丁目,小,kikusui,abcd23"></textarea>
-<div class="d">列の順番: グループID / 名前 / 種類(大か小) / 所属する大グループのID / 合言葉<br>種類・所属・合言葉は、空欄でもOKです。合言葉が空欄の行は、自動で作ります。大グループも同じ一覧に書けます。</div>
-<button id="tp" class="outline" type="button">ひな形(CSV)をダウンロード</button>
-<button id="ck" type="button">確認する</button><div id="m"></div></div><div id="pv"></div>`, String.raw`
-const $=i=>document.getElementById(i);
+const bulkPage = () => page("グループをまとめて登録", `<style>main{max-width:1000px}
+.tb{width:100%;min-width:920px;border-collapse:collapse;font-size:18px}
+.tb th{text-align:left;font-size:16px;color:var(--s);padding:4px 6px;white-space:nowrap;font-weight:bold}
+.tb td{padding:6px 4px;vertical-align:top;border-top:1px solid var(--line)}
+.tb td.n{color:var(--s);padding-top:16px}
+.tb input,.tb select{width:100%;margin:0;padding:8px;font-size:18px;border:2px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}
+.tb select:disabled{opacity:.5}
+.tb tr.er input,.tb tr.er select{border-color:var(--err)}
+.tb .st{min-width:64px;font-size:17px;white-space:nowrap}
+.tb tr.nt td{border-top:0;padding:0 4px 8px 34px;font-size:16px}
+.tb tr.ex input,.tb tr.ex select{opacity:.55}</style>
+<h1>グループをまとめて登録</h1><div style="color:var(--err);font-weight:bold;border:3px solid var(--err);border-radius:12px;padding:12px;margin-bottom:16px">【大事】合言葉は、登録したあとに、あとから確認することができません。登録が終わったら、必ず「CSVを保存」してください。</div>
+<div class="c"><label>管理用の合言葉</label><input id="ad" type="password"></div>
+<div id="ed" class="c" style="padding:10px"><div style="overflow-x:auto"><table class="tb"><thead><tr><th>#</th><th style="min-width:120px">グループID<br><span style="font-weight:normal">(半角英数字とハイフン)</span></th><th style="min-width:150px">名前</th><th style="min-width:140px">種類</th><th style="min-width:190px">所属する大グループ</th><th style="min-width:130px">合言葉<br><span style="font-weight:normal">(半角英数字・空欄なら自動)</span></th><th style="min-width:64px">状態</th><th style="min-width:44px"></th></tr></thead><tbody id="tb"></tbody></table></div>
+<div class="d" style="margin-top:10px">一番下の行に入力すると、次の行が自動で増えます。Excelやスプレッドシートからコピーして、表の「グループID」の欄に貼り付けると、まとめて入ります。(列の順番: グループID / 名前 / 種類(大か小) / 所属する大グループのID / 合言葉)</div>
+<button id="ck" type="button">確認する</button><div id="m"></div></div><div id="pv"></div><div id="rs"></div>`, String.raw`
+const $=i=>document.getElementById(i),tb=$("tb");
 const CH=40; // 1回に送る件数(サーバーの BULK_MAX と同じ値にする)
-let rows=[],res=[];
+let big=[],res=[];
+const KN={big:"大",small:"小","":"-"};
+const mk=(t,o)=>Object.assign(document.createElement(t),o||{});
+const clean=s=>String(s||"").normalize("NFKC").toLowerCase().replace(/[^a-z0-9]/g,""); // 合言葉用(半角英数字のみ)
+const cleanId=s=>String(s||"").normalize("NFKC").toLowerCase().replace(/[^a-z0-9-]/g,""); // ID用(ハイフンも可)
 const csv=a=>a.map(r=>r.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(",")).join("\r\n");
 function dl(name,text){const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["﻿"+text],{type:"text/csv"}));a.download=name;document.body.append(a);a.click();a.remove()}
-function parse(t){const out=[];
-t.split(/\r?\n/).forEach(l=>{if(!l.trim())return;
-const c=(l.indexOf("\t")>=0?l.split("\t"):l.split(/,|，/)).map(x=>x.trim().replace(/^"(.*)"$/,"$1"));
-out.push({slug:c[0]||"",name:c[1]||"",kind:c[2]||"",parent:c[3]||"",pw:c[4]||""})});
-if(out.length&&/^(グループid|id|slug)$/i.test(out[0].slug))out.shift();return out}
 async function call(body){const r=await fetch("/api/new-bulk",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});return{r,d:await r.json().catch(()=>({}))}}
-const cell=(tr,t,c)=>{const td=tr.insertCell();td.style.cssText="padding:6px 8px;vertical-align:top;word-break:break-all";td.textContent=t;if(c)td.style.color=c;return td};
-const KN={big:"大",small:"小","":"-"};
-$("tp").onclick=()=>dl("groups-template.csv",csv([["グループID","名前","種類(大か小)","所属する大グループのID","合言葉(空欄なら自動)"],["kikusui","菊水地区","大","",""],["1-1","1条1丁目","小","kikusui",""]]));
-$("ck").onclick=async()=>{const m=$("m");m.style.color="var(--err)";m.textContent="";$("pv").textContent="";
-rows=parse($("tx").value);
-if(!rows.length){m.textContent="一覧を貼り付けてください。";return}
+const R=()=>[...tb.rows].filter(t=>t._r);
+function num(){R().forEach((t,i)=>{t._r.no.textContent=i+1})}
+function changed(){$("pv").textContent="";tb.querySelectorAll("tr.nt").forEach(t=>t.remove());R().forEach(t=>{t._r.st.textContent="";t.classList.remove("er","ex")})}
+// 所属する大グループの選択肢: すでに登録済みの大グループ + この表で「大グループ」にした行
+function rebuild(){
+const here=R().map(t=>t._r).filter(r=>r.kd.value==="big"&&r.id.value.length>=2).map(r=>({s:r.id.value,n:r.nm.value.trim()}));
+const seen=new Set(),list=[];big.concat(here).forEach(x=>{if(!seen.has(x.s)){seen.add(x.s);list.push(x)}});
+R().forEach(t=>{const r=t._r,own=r.id.value,isBig=r.kd.value==="big";
+r.pa.textContent="";r.pa.append(new Option("なし(あとで選べます)",""));
+list.forEach(x=>{if(x.s!==own)r.pa.append(new Option((x.n||"名前なし")+"("+x.s+")",x.s))});
+if(r.parent&&!list.some(x=>x.s===r.parent&&x.s!==own))r.pa.append(new Option("見つかりません: "+r.parent,r.parent));
+r.pa.value=isBig?"":r.parent;r.pa.disabled=isBig})}
+function fill(tr,t){const rows=[];
+t.replace(/[\r\n]+$/,"").split(/\r?\n/).forEach(l=>{if(!l.trim())return;
+const c=(l.indexOf("\t")>=0?l.split("\t"):l.split(/,|，/)).map(x=>x.trim().replace(/^"(.*)"$/,"$1"));
+rows.push({slug:c[0]||"",name:c[1]||"",kind:/^(大|big)/i.test(c[2]||"")?"big":"small",parent:String(c[3]||"").normalize("NFKC").toLowerCase().trim(),pw:c[4]||""})});
+if(rows.length&&/^(グループid|id|slug)$/i.test(rows[0].slug))rows.shift();
+let i=R().indexOf(tr);
+rows.forEach(v=>{if(i>=R().length)addRow();const r=R()[i++]._r;r.id.value=cleanId(v.slug);r.nm.value=v.name;r.kd.value=v.kind;r.parent=v.kind==="big"?"":v.parent;r.pw.value=clean(v.pw)});
+ensure();rebuild();changed()}
+function addRow(v){v=v||{};const tr=tb.insertRow(),r={parent:v.parent||""};tr._r=r;const td=()=>tr.insertCell();
+r.no=td();r.no.className="n";
+r.id=mk("input",{maxLength:30,value:cleanId(v.slug),placeholder:"例: kikusui"});r.id.setAttribute("inputmode","latin");r.id.setAttribute("autocapitalize","off");r.id.autocomplete="off";td().append(r.id);
+r.nm=mk("input",{maxLength:40,value:v.name||"",placeholder:"例: 菊水地区"});td().append(r.nm);
+r.kd=mk("select");[["small","小グループ"],["big","大グループ"]].forEach(a=>r.kd.append(new Option(a[1],a[0])));r.kd.value=v.kind==="big"?"big":"small";td().append(r.kd);
+r.pa=mk("select");td().append(r.pa);
+r.pw=mk("input",{maxLength:30,value:clean(v.pw),placeholder:"空欄なら自動"});r.pw.setAttribute("inputmode","latin");r.pw.setAttribute("autocapitalize","off");r.pw.autocomplete="off";td().append(r.pw);
+r.st=td();r.st.className="st";
+const x=mk("button",{type:"button",textContent:"×",title:"この行を消す",className:"r sm"});x.style.cssText="margin:0;padding:6px 12px;font-size:20px";x.onclick=()=>{tr.remove();ensure();num();rebuild();changed()};td().append(x);
+const fix=(el,f)=>{const c=f(el.value);if(c!==el.value)el.value=c};
+r.id.oninput=e=>{if(!e.isComposing)fix(r.id,cleanId);rebuild();changed();ensure()};r.id.onchange=()=>{fix(r.id,cleanId);rebuild();ensure()};
+r.pw.oninput=e=>{if(!e.isComposing)fix(r.pw,clean);changed();ensure()};r.pw.onchange=()=>{fix(r.pw,clean);ensure()};
+r.nm.oninput=()=>{rebuild();changed();ensure()};
+r.kd.onchange=()=>{if(r.kd.value==="big")r.parent="";rebuild();changed()};
+r.pa.onchange=()=>{r.parent=r.pa.value;changed()};
+[r.id,r.nm,r.pw].forEach(el=>{el.onpaste=e=>{const t=(e.clipboardData||window.clipboardData).getData("text").replace(/[\r\n]+$/,"");if(!/[\n\t]/.test(t))return;e.preventDefault();fill(tr,t)}});
+num();rebuild()}
+function ensure(){const rs=R(),l=rs[rs.length-1];if(!l||l._r.id.value||l._r.nm.value||l._r.pw.value)addRow()}
+function collect(){const out=[],map=[];
+R().forEach(t=>{const r=t._r,slug=r.id.value.trim(),name=r.nm.value.trim(),pw=r.pw.value.trim();
+if(!slug&&!name&&!pw)return;
+out.push({slug,name,kind:r.kd.value,parent:r.kd.value==="big"?"":r.parent,pw});map.push(t)});
+return{out,map}}
+$("ck").onclick=async()=>{const m=$("m");m.style.color="var(--err)";m.textContent="";changed();
+const{out,map}=collect();
+if(!out.length){m.textContent="表に、1行以上書いてください。";return}
 if(!$("ad").value){m.textContent="管理用の合言葉を入れてください。";return}
 $("ck").disabled=true;
-try{const{r,d}=await call({admin:$("ad").value,dry:true,rows});
+try{const{r,d}=await call({admin:$("ad").value,dry:true,rows:out});
 if(!r.ok||!d.ok){m.textContent=d.message||"確認できませんでした。";return}
-preview(d)}catch(e){m.textContent="うまくいきませんでした。もう一度ためしてください。"}finally{$("ck").disabled=false}};
-function preview(d){const pv=$("pv");pv.textContent="";const c=document.createElement("div");c.className="c";
-const s=document.createElement("div");s.className="t";s.textContent="新規 "+d.n+"件 / 登録済み(飛ばします) "+d.ex+"件 / エラー "+d.er+"件";c.append(s);
-const tb=document.createElement("table");tb.style.cssText="width:100%;border-collapse:collapse;font-size:18px;margin-top:8px";
-d.rows.forEach(x=>{const tr=tb.insertRow();tr.style.borderTop="1px solid var(--line)";
-const bad=x.st==="error";cell(tr,x.i+1);cell(tr,x.slug);cell(tr,x.name);cell(tr,KN[x.k]+(x.p?" → "+x.p:""));
-const td=cell(tr,x.st==="error"?"エラー":x.st==="exists"?"登録済み":"新規",bad?"var(--err)":x.st==="exists"?"var(--s)":"var(--g)");td.style.fontWeight="bold";
-const note=x.msg||x.warn;if(note){const n=document.createElement("div");n.style.cssText="font-weight:normal;font-size:16px;color:"+(bad?"var(--err)":"var(--s)");n.textContent=note;td.append(n)}});
-c.append(tb);
-if(d.er){const e=document.createElement("div");e.style.cssText="color:var(--err);font-weight:bold;margin-top:12px";e.textContent="エラーの行を直して、もう一度「確認する」を押してください。";c.append(e)}
-else if(d.n){const b=document.createElement("button");b.id="rg";b.type="button";b.textContent="この内容で登録する("+d.n+"件)";b.onclick=()=>reg(d);c.append(b)}
+show(d,out,map)}catch(e){m.textContent="うまくいきませんでした。もう一度ためしてください。"}finally{$("ck").disabled=false}};
+function show(d,out,map){const pv=$("pv");pv.textContent="";
+d.rows.forEach(x=>{const tr=map[x.i],st=tr._r.st,bad=x.st==="error",col=bad?"var(--err)":x.st==="exists"?"var(--s)":"var(--g)";st.textContent="";
+const b=mk("div",{textContent:bad?"エラー":x.st==="exists"?"登録済み":"新規"});b.style.cssText="font-weight:bold;color:"+col;st.append(b);
+const note=x.msg||x.warn;if(note){const nr=mk("tr",{className:"nt"}),nc=nr.insertCell();nc.colSpan=8;nc.textContent=(bad?"エラー: ":x.st==="exists"?"登録済み: ":"注意: ")+note;nc.style.color=bad?"var(--err)":"var(--s)";if(bad)nc.style.fontWeight="bold";tr.after(nr)}
+if(bad)tr.classList.add("er");if(x.st==="exists")tr.classList.add("ex")});
+const c=mk("div",{className:"c"});c.append(mk("div",{className:"t",textContent:"新規 "+d.n+"件 / 登録済み(飛ばします) "+d.ex+"件 / エラー "+d.er+"件"}));
+if(d.er){const e=mk("div",{textContent:"赤くなっている行を直して、もう一度「確認する」を押してください。"});e.style.cssText="color:var(--err);font-weight:bold;margin-top:8px";c.append(e)}
+else if(d.n){const b=mk("button",{id:"rg",type:"button",textContent:"この内容で登録する("+d.n+"件)"});b.onclick=()=>reg(d,out);c.append(b)}
 pv.append(c)}
-async function reg(d){const m=$("m"),b=$("rg");b.disabled=true;$("ck").disabled=true;m.style.color="var(--err)";m.textContent="登録しています…";res=[];
+async function reg(d,out){const m=$("m"),b=$("rg");b.disabled=true;$("ck").disabled=true;m.style.color="var(--err)";m.textContent="登録しています…";
 // 大グループを先に登録する(所属先が先に登録されている必要があるため)
-const todo=d.rows.filter(x=>x.st==="new").sort((a,b)=>(b.k==="big")-(a.k==="big")).map(x=>rows[x.i]);
+const todo=d.rows.filter(x=>x.st==="new").sort((p,q)=>(q.k==="big")-(p.k==="big")).map(x=>out[x.i]);
 let fail="";
 for(let i=0;i<todo.length;i+=CH){
 try{const{r,d:q}=await call({admin:$("ad").value,rows:todo.slice(i,i+CH)});
 if(!r.ok||!q.ok){fail=q.message||"登録できませんでした。";break}
 q.rows.forEach(x=>{if(x.st==="new")res.push(x)})}catch(e){fail="うまくいきませんでした。";break}}
+$("ck").disabled=false;m.textContent="";$("pv").textContent="";
+if(!fail)$("ed").style.display="none";
 done(fail)}
-function done(fail){const m=$("m"),pv=$("pv");pv.textContent="";m.textContent="";
-const c=document.createElement("div");c.className="c";
-const h=document.createElement("div");h.className="t";h.style.color=fail?"var(--err)":"var(--g)";h.textContent=fail?"途中で止まりました: "+fail+"(登録できた"+res.length+"件の合言葉は、下に出ています)":res.length+"件、登録しました。";c.append(h);
-if(res.length){const w=document.createElement("div");w.style.cssText="color:var(--err);font-weight:bold;border:3px solid var(--err);border-radius:12px;padding:12px;margin:12px 0";w.textContent="この画面を閉じると、合言葉は見られません。必ず「CSVを保存」を押してください。";c.append(w);
+function done(fail){const rs=$("rs");rs.textContent="";
+const c=mk("div",{className:"c"}),h=mk("div",{className:"t",textContent:fail?"途中で止まりました: "+fail+"(登録できた"+res.length+"件の合言葉は、下に出ています。続きは、表を直して「確認する」からやり直せます)":res.length+"件、登録しました。"});h.style.color=fail?"var(--err)":"var(--g)";c.append(h);
+if(res.length){const w=mk("div",{textContent:"この画面を閉じると、合言葉は見られません。必ず「CSVを保存」を押してください。"});w.style.cssText="color:var(--err);font-weight:bold;border:3px solid var(--err);border-radius:12px;padding:12px;margin:12px 0";c.append(w);
 const o=location.origin,all=[["グループID","名前","種類","所属","合言葉","見る画面","載せる画面"]].concat(res.map(x=>[x.slug,x.name,KN[x.k],x.p,x.pw,o+"/g/"+x.slug,o+"/g/"+x.slug+"/post"]));
-const b1=document.createElement("button");b1.type="button";b1.textContent="CSVを保存";b1.onclick=()=>dl("groups-"+new Date().toISOString().slice(0,10)+".csv",csv(all));c.append(b1);
-const b2=document.createElement("button");b2.type="button";b2.className="outline";b2.textContent="表をコピー(スプレッドシートに貼れます)";b2.onclick=async()=>{try{await navigator.clipboard.writeText(all.map(r=>r.join("\t")).join("\n"));b2.textContent="コピーしました"}catch(e){b2.textContent="コピーできませんでした。CSVを保存してください"}};c.append(b2);
-const tb=document.createElement("table");tb.style.cssText="width:100%;border-collapse:collapse;font-size:18px;margin-top:12px";
-res.forEach(x=>{const tr=tb.insertRow();tr.style.borderTop="1px solid var(--line)";cell(tr,x.slug);cell(tr,x.name);cell(tr,KN[x.k]+(x.p?" → "+x.p:""));const td=cell(tr,x.pw);td.style.fontWeight="bold"});c.append(tb)}
-pv.append(c);window.scrollTo(0,0)}`);
+const b1=mk("button",{type:"button",textContent:"CSVを保存"});b1.onclick=()=>dl("groups-"+new Date().toISOString().slice(0,10)+".csv",csv(all));c.append(b1);
+const b2=mk("button",{type:"button",className:"outline",textContent:"表をコピー(スプレッドシートに貼れます)"});b2.onclick=async()=>{try{await navigator.clipboard.writeText(all.map(r=>r.join("\t")).join("\n"));b2.textContent="コピーしました"}catch(e){b2.textContent="コピーできませんでした。CSVを保存してください"}};c.append(b2);
+const t=mk("table");t.style.cssText="width:100%;border-collapse:collapse;font-size:18px;margin-top:12px";
+res.forEach(x=>{const tr=t.insertRow();tr.style.borderTop="1px solid var(--line)";[x.slug,x.name,KN[x.k]+(x.p?" → "+x.p:""),x.pw].forEach((v,i)=>{const td=tr.insertCell();td.style.cssText="padding:6px 8px;vertical-align:top;word-break:break-all";td.textContent=v;if(i===3)td.style.fontWeight="bold"})});c.append(t)}
+rs.append(c);window.scrollTo(0,0)}
+fetch("/api/bigs").then(r=>r.json()).then(d=>{big=d.groups||[];rebuild()}).catch(()=>{});
+for(let i=0;i<3;i++)addRow();`);
 
 // ---- グループ検索(トップページ) ----
 // グループの一覧は "gl" というキーにまとめて持つ(最初の1回だけ、保存済みのグループから作る)
