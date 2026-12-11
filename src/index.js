@@ -532,7 +532,12 @@ async function postPage(slug, env, ok, req) {
 <div id="fn" class="t">まだ選んでいません</div>
 <label>題名(書かなくても大丈夫です)</label><input id="title" maxlength="100">
 <button id="send" type="button">載せて通知を送る</button><div id="m" style="color:var(--g)">${ok ? "載せて、登録者に通知を送りました。" : ""}</div></div>
-${parentBox}<button class="r" id="out" type="button" style="margin-bottom:24px">ログアウト</button><h1 style="font-size:26px">載せたもの・確認状況</h1>${list || `<div class="c">まだありません。</div>`}${inherited}`;
+${parentBox}<button class="r" id="out" type="button" style="margin-bottom:24px">ログアウト</button><h1 style="font-size:26px">載せたもの・確認状況</h1>${list || `<div class="c">まだありません。</div>`}${inherited}
+<div class="c" style="margin-top:32px"><div class="t">QRコードとリンク</div>
+<div class="d" style="margin-bottom:6px">ボタンを押すと、ボタンの下にQRコードとリンクが出ます。(ほかの画面には移りません)</div>
+<button id="qv" type="button" class="outline">見る側のQRコードとリンク</button><div id="qvb"></div>
+<button id="qp" type="button" class="outline">載せる側のQRコードとリンク</button><div id="qpb"></div></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>`;
 
   return page("回覧板を載せる", body, String.raw`
 const $=i=>document.getElementById(i),S="${slug}";
@@ -561,6 +566,18 @@ const t0=$("title").value||(fs.length===1&&!tx?fs[0].name.replace(/\.[^.]*$/,"")
 const r=await fetch("/api/post/"+S,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({title:t0,text:tx,files:names})}),d=await r.json().catch(()=>({}));
 if(!r.ok||!d.ok)throw new Error(d.message||"うまく載せられませんでした。")
 location.href=location.pathname+"?ok=1"}catch(e){msg(e.message)}finally{$("send").disabled=false}};
+const QB=[["qv","見る側","/g/"+S],["qp","載せる側","/g/"+S+"/post"]];
+QB.forEach(([id,label,path])=>{const b=$(id),box=$(id+"b");
+b.onclick=()=>{const open=box.childNodes.length>0;
+QB.forEach(([i2,l2])=>{$(i2+"b").textContent="";$(i2).textContent=l2+"のQRコードとリンク"});
+if(open)return;
+const u=location.origin+path,w=document.createElement("div");w.style.cssText="text-align:center;margin:12px 0";
+const t=document.createElement("div");t.className="t";t.textContent=label+"のQRコード";w.append(t);
+if(window.QRCode){const q=document.createElement("div");q.style.cssText="background:#fff;padding:12px;display:inline-block;margin:8px 0";w.append(q);new QRCode(q,{text:u,width:200,height:200})}
+const a=document.createElement("div");a.style.cssText="word-break:break-all;font-size:18px;user-select:all";a.textContent=u;w.append(a);
+const c=document.createElement("button");c.type="button";c.className="outline sm";c.textContent="リンクをコピー";
+c.onclick=async()=>{try{await navigator.clipboard.writeText(u);c.textContent="コピーしました"}catch(e){c.textContent="コピーできません。上のリンクを長押ししてください"}};w.append(c);
+box.append(w);b.textContent=label+"のQRコードを閉じる"}});
 document.querySelectorAll("button[data-id]").forEach(b=>b.onclick=async()=>{
 if(!confirm("この回覧板を削除します。よろしいですか?"))return;
 const r=await fetch("/api/del/"+S,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:b.dataset.id})}),d=await r.json().catch(()=>({}));
@@ -734,7 +751,7 @@ async function apiLogin(req, env) {
 }
 const apiLogout = () => new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json", "set-cookie": "s=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax" } });
 
-const newPage = () => page("グループを登録", `<h1>グループを登録</h1><div style="color:var(--err);font-weight:bold;border:3px solid var(--err);border-radius:12px;padding:12px;margin-bottom:16px">【大事】グループIDと合言葉は、登録したあとに、あとから確認することができません。必ず紙やスマホのメモに書いて、保存してください。</div><div class="c">
+const newPage = () => page("グループを登録", `<h1>グループを登録</h1><a class="b outline" href="/new/bulk" style="background:none;border:3px solid var(--g);color:var(--g);margin:0 0 16px">たくさんまとめて登録する</a><div style="color:var(--err);font-weight:bold;border:3px solid var(--err);border-radius:12px;padding:12px;margin-bottom:16px">【大事】グループIDと合言葉は、登録したあとに、あとから確認することができません。必ず紙やスマホのメモに書いて、保存してください。</div><div class="c">
 <label>管理用の合言葉</label><input id="ad" type="password">
 <label>グループID(半角の小文字英数字とハイフン、2〜30文字)</label><input id="sl" placeholder="例: 1-1">
 <label>グループの名前</label><input id="nm" maxlength="40" placeholder="例: 1条1丁目">
@@ -781,6 +798,128 @@ async function apiNew(req, env) {
   await Promise.all(ks.keys.map(k => env.FILES.delete(k.name)));
   return json({ ok: true, slug: b.slug });
 }
+
+// ---- グループのまとめ登録 (/new/bulk) ----
+// 1回に書き込める件数。KVへの書き込みは1件ごとに外部アクセス1回と数えられ、無料プランは1リクエストあたり50回まで。
+// (1件=1回 + 一覧の読み書きなど約6回) なので、無料プランでは40件が上限。有料(Pro)にしたら 200 くらいまで上げてよい。
+// ※ 画面側(bulkPage 内の CH)も同じ値にそろえること
+const BULK_MAX = 40, BULK_DRY = 300, PW_LEN = 6;
+const PW_CHARS = "abcdefghjkmnpqrstuvwxyz23456789"; // 間違えやすい i l o 0 1 は使わない
+const KINDS = { "": "", "大": "big", "大グループ": "big", big: "big", "小": "small", "小グループ": "small", small: "small" };
+const nf = s => String(s ?? "").normalize("NFKC").trim();
+const nostore = o => new Response(JSON.stringify(o), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+
+// 貼り付けられた行を検査して、どう登録するかを決める(確認のときも、登録のときも同じ処理を使う)
+function bulkPlan(rows, gl) {
+  const have = new Map(gl.map(x => [x.s, x])), seen = new Set(), re = new RegExp(`^${SLUG}$`);
+  const out = rows.map((r, i) => {
+    r = r || {};
+    const o = { i, slug: nf(r.slug).toLowerCase(), name: String(r.name ?? "").trim(), pw: nf(r.pw), parent: nf(r.parent).toLowerCase(), st: "new" };
+    const kd = KINDS[nf(r.kind).toLowerCase()];
+    if (!re.test(o.slug)) return { ...o, st: "error", msg: "グループIDは半角の小文字英数字とハイフンで、2〜30文字にしてください。" };
+    if (seen.has(o.slug)) return { ...o, st: "error", msg: "同じグループIDが、貼り付けた一覧の中に2回あります。" };
+    seen.add(o.slug);
+    if (have.has(o.slug)) return { ...o, st: "exists", msg: "すでに登録されているので、飛ばします。" };
+    if (!o.name || o.name.length > 40) return { ...o, st: "error", msg: "名前は1〜40文字にしてください。" };
+    if (kd === undefined) return { ...o, st: "error", msg: "種類は「大」か「小」を入れるか、空欄にしてください。" };
+    if (o.pw && o.pw.length < 4) return { ...o, st: "error", msg: "合言葉は4文字以上にしてください。(空欄なら自動で作ります)" };
+    return { ...o, k: kd };
+  });
+  const news = out.filter(o => o.st === "new"), bySlug = new Map(news.map(o => [o.slug, o]));
+  // 所属先: すでにある大グループか、同じ一覧の中の大グループだけ選べる。選べないときは「所属なし」にして知らせる(あとから選べる)
+  for (const o of news) {
+    if (!o.parent) continue;
+    if (o.k === "big") { o.warn = "大グループなので、所属先は使いません。"; o.parent = ""; continue; }
+    const e = have.get(o.parent), b = bySlug.get(o.parent);
+    const ok = o.parent !== o.slug && (e ? !e.p && e.k !== "small" : !!b && !b.parent && b.k !== "small");
+    if (!ok) { o.warn = "所属先「" + o.parent + "」は大グループとして選べないので、所属なしにします。(あとから選べます)"; o.parent = ""; }
+  }
+  // 配下に小グループがある行は、種類が空欄でも大グループにする
+  const kids = new Set(news.filter(o => o.parent).map(o => o.parent));
+  for (const o of news) if (kids.has(o.slug)) o.k = "big";
+  return out;
+}
+
+async function apiBulk(req, env) {
+  const b = await req.json().catch(() => ({}));
+  const lk = "l:~admin:" + ipKey(req), l = await env.FILES.get(lk, "json"), w = waitOf(l);
+  if (w) return json({ ok: false, message: lockMsg(w) }, 429);
+  if (!env.ADMIN_PASS || b.admin !== env.ADMIN_PASS) return miss(env, lk, l, "管理用の合言葉");
+  if (l) await env.FILES.delete(lk);
+  const rows = Array.isArray(b.rows) ? b.rows : [], dry = b.dry === true, max = dry ? BULK_DRY : BULK_MAX;
+  if (!rows.length || rows.length > max) return json({ ok: false, message: `一度に扱えるのは1〜${max}件です。` }, 400);
+  const gl = await groupList(env), plan = bulkPlan(rows, gl);
+  const cnt = s => plan.filter(x => x.st === s).length, sum = { n: cnt("new"), ex: cnt("exists"), er: cnt("error") };
+  const view = x => ({ i: x.i, slug: x.slug, name: x.name, st: x.st, k: x.k || "", p: x.parent || "", ...(x.msg ? { msg: x.msg } : {}), ...(x.warn ? { warn: x.warn } : {}) });
+  if (dry) return nostore({ ok: true, ...sum, rows: plan.map(view) });
+  if (sum.er) return json({ ok: false, message: "エラーの行があります。「確認する」からやり直してください。" }, 400);
+  const news = plan.filter(x => x.st === "new");
+  for (const x of news) x.pw = x.pw || Array.from(crypto.getRandomValues(new Uint8Array(PW_LEN)), v => PW_CHARS[v % PW_CHARS.length]).join("");
+  await Promise.all(news.map(async x => env.FILES.put("g:" + x.slug, JSON.stringify({ name: x.name, h: await sha(x.slug + ":" + x.pw), ...(x.parent ? { p: x.parent } : {}), ...(x.k ? { k: x.k } : {}) }))));
+  // 一覧(gl)は、最後に1回だけ書く
+  if (news.length) await env.FILES.put("gl", JSON.stringify([...gl, ...news.map(x => ({ s: x.slug, n: x.name, ...(x.parent ? { p: x.parent } : {}), ...(x.k ? { k: x.k } : {}) }))]));
+  return nostore({ ok: true, ...sum, rows: plan.map(x => ({ ...view(x), ...(x.st === "new" ? { pw: x.pw } : {}) })) });
+}
+
+const bulkPage = () => page("グループをまとめて登録", `<h1>グループをまとめて登録</h1><div style="color:var(--err);font-weight:bold;border:3px solid var(--err);border-radius:12px;padding:12px;margin-bottom:16px">【大事】合言葉は、登録したあとに、あとから確認することができません。登録が終わったら、必ず「CSVを保存」してください。</div><div class="c">
+<label>管理用の合言葉</label><input id="ad" type="password">
+<label>グループの一覧(Excelやスプレッドシートから、コピーして貼り付けてください)</label>
+<textarea id="tx" rows="10" style="width:100%;font:inherit;font-size:18px;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 10px" placeholder="例:&#10;kikusui,菊水地区,大,,&#10;1-1,1条1丁目,小,kikusui,&#10;1-2,1条2丁目,小,kikusui,abcd23"></textarea>
+<div class="d">列の順番: グループID / 名前 / 種類(大か小) / 所属する大グループのID / 合言葉<br>種類・所属・合言葉は、空欄でもOKです。合言葉が空欄の行は、自動で作ります。大グループも同じ一覧に書けます。</div>
+<button id="tp" class="outline" type="button">ひな形(CSV)をダウンロード</button>
+<button id="ck" type="button">確認する</button><div id="m"></div></div><div id="pv"></div>`, String.raw`
+const $=i=>document.getElementById(i);
+const CH=40; // 1回に送る件数(サーバーの BULK_MAX と同じ値にする)
+let rows=[],res=[];
+const csv=a=>a.map(r=>r.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(",")).join("\r\n");
+function dl(name,text){const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["﻿"+text],{type:"text/csv"}));a.download=name;document.body.append(a);a.click();a.remove()}
+function parse(t){const out=[];
+t.split(/\r?\n/).forEach(l=>{if(!l.trim())return;
+const c=(l.indexOf("\t")>=0?l.split("\t"):l.split(/,|，/)).map(x=>x.trim().replace(/^"(.*)"$/,"$1"));
+out.push({slug:c[0]||"",name:c[1]||"",kind:c[2]||"",parent:c[3]||"",pw:c[4]||""})});
+if(out.length&&/^(グループid|id|slug)$/i.test(out[0].slug))out.shift();return out}
+async function call(body){const r=await fetch("/api/new-bulk",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});return{r,d:await r.json().catch(()=>({}))}}
+const cell=(tr,t,c)=>{const td=tr.insertCell();td.style.cssText="padding:6px 8px;vertical-align:top;word-break:break-all";td.textContent=t;if(c)td.style.color=c;return td};
+const KN={big:"大",small:"小","":"-"};
+$("tp").onclick=()=>dl("groups-template.csv",csv([["グループID","名前","種類(大か小)","所属する大グループのID","合言葉(空欄なら自動)"],["kikusui","菊水地区","大","",""],["1-1","1条1丁目","小","kikusui",""]]));
+$("ck").onclick=async()=>{const m=$("m");m.style.color="var(--err)";m.textContent="";$("pv").textContent="";
+rows=parse($("tx").value);
+if(!rows.length){m.textContent="一覧を貼り付けてください。";return}
+if(!$("ad").value){m.textContent="管理用の合言葉を入れてください。";return}
+$("ck").disabled=true;
+try{const{r,d}=await call({admin:$("ad").value,dry:true,rows});
+if(!r.ok||!d.ok){m.textContent=d.message||"確認できませんでした。";return}
+preview(d)}catch(e){m.textContent="うまくいきませんでした。もう一度ためしてください。"}finally{$("ck").disabled=false}};
+function preview(d){const pv=$("pv");pv.textContent="";const c=document.createElement("div");c.className="c";
+const s=document.createElement("div");s.className="t";s.textContent="新規 "+d.n+"件 / 登録済み(飛ばします) "+d.ex+"件 / エラー "+d.er+"件";c.append(s);
+const tb=document.createElement("table");tb.style.cssText="width:100%;border-collapse:collapse;font-size:18px;margin-top:8px";
+d.rows.forEach(x=>{const tr=tb.insertRow();tr.style.borderTop="1px solid var(--line)";
+const bad=x.st==="error";cell(tr,x.i+1);cell(tr,x.slug);cell(tr,x.name);cell(tr,KN[x.k]+(x.p?" → "+x.p:""));
+const td=cell(tr,x.st==="error"?"エラー":x.st==="exists"?"登録済み":"新規",bad?"var(--err)":x.st==="exists"?"var(--s)":"var(--g)");td.style.fontWeight="bold";
+const note=x.msg||x.warn;if(note){const n=document.createElement("div");n.style.cssText="font-weight:normal;font-size:16px;color:"+(bad?"var(--err)":"var(--s)");n.textContent=note;td.append(n)}});
+c.append(tb);
+if(d.er){const e=document.createElement("div");e.style.cssText="color:var(--err);font-weight:bold;margin-top:12px";e.textContent="エラーの行を直して、もう一度「確認する」を押してください。";c.append(e)}
+else if(d.n){const b=document.createElement("button");b.id="rg";b.type="button";b.textContent="この内容で登録する("+d.n+"件)";b.onclick=()=>reg(d);c.append(b)}
+pv.append(c)}
+async function reg(d){const m=$("m"),b=$("rg");b.disabled=true;$("ck").disabled=true;m.style.color="var(--err)";m.textContent="登録しています…";res=[];
+// 大グループを先に登録する(所属先が先に登録されている必要があるため)
+const todo=d.rows.filter(x=>x.st==="new").sort((a,b)=>(b.k==="big")-(a.k==="big")).map(x=>rows[x.i]);
+let fail="";
+for(let i=0;i<todo.length;i+=CH){
+try{const{r,d:q}=await call({admin:$("ad").value,rows:todo.slice(i,i+CH)});
+if(!r.ok||!q.ok){fail=q.message||"登録できませんでした。";break}
+q.rows.forEach(x=>{if(x.st==="new")res.push(x)})}catch(e){fail="うまくいきませんでした。";break}}
+done(fail)}
+function done(fail){const m=$("m"),pv=$("pv");pv.textContent="";m.textContent="";
+const c=document.createElement("div");c.className="c";
+const h=document.createElement("div");h.className="t";h.style.color=fail?"var(--err)":"var(--g)";h.textContent=fail?"途中で止まりました: "+fail+"(登録できた"+res.length+"件の合言葉は、下に出ています)":res.length+"件、登録しました。";c.append(h);
+if(res.length){const w=document.createElement("div");w.style.cssText="color:var(--err);font-weight:bold;border:3px solid var(--err);border-radius:12px;padding:12px;margin:12px 0";w.textContent="この画面を閉じると、合言葉は見られません。必ず「CSVを保存」を押してください。";c.append(w);
+const o=location.origin,all=[["グループID","名前","種類","所属","合言葉","見る画面","載せる画面"]].concat(res.map(x=>[x.slug,x.name,KN[x.k],x.p,x.pw,o+"/g/"+x.slug,o+"/g/"+x.slug+"/post"]));
+const b1=document.createElement("button");b1.type="button";b1.textContent="CSVを保存";b1.onclick=()=>dl("groups-"+new Date().toISOString().slice(0,10)+".csv",csv(all));c.append(b1);
+const b2=document.createElement("button");b2.type="button";b2.className="outline";b2.textContent="表をコピー(スプレッドシートに貼れます)";b2.onclick=async()=>{try{await navigator.clipboard.writeText(all.map(r=>r.join("\t")).join("\n"));b2.textContent="コピーしました"}catch(e){b2.textContent="コピーできませんでした。CSVを保存してください"}};c.append(b2);
+const tb=document.createElement("table");tb.style.cssText="width:100%;border-collapse:collapse;font-size:18px;margin-top:12px";
+res.forEach(x=>{const tr=tb.insertRow();tr.style.borderTop="1px solid var(--line)";cell(tr,x.slug);cell(tr,x.name);cell(tr,KN[x.k]+(x.p?" → "+x.p:""));const td=cell(tr,x.pw);td.style.fontWeight="bold"});c.append(tb)}
+pv.append(c);window.scrollTo(0,0)}`);
 
 // ---- グループ検索(トップページ) ----
 // グループの一覧は "gl" というキーにまとめて持つ(最初の1回だけ、保存済みのグループから作る)
@@ -832,10 +971,12 @@ export default {
       if (p === "/icon.png" || p === "/favicon.ico") return icon();
       if (p === "/sw.js") return swScript();
       if (p === "/new") return newPage();
+      if (p === "/new/bulk") return bulkPage();
       if (p === "/login") return loginPage(u.searchParams.get("g") || "");
       if (p === "/api/login" && post) return apiLogin(req, env);
       if (p === "/api/logout" && post) return apiLogout();
       if (p === "/api/new" && post) return apiNew(req, env);
+      if (p === "/api/new-bulk" && post) return apiBulk(req, env);
       if ((r = new RegExp(`^/g/(${SLUG})/?$`).exec(p))) return view(r[1], env);
       if ((r = new RegExp(`^/g/(${SLUG})/manifest\\.json$`).exec(p))) return manifest(r[1], env);
       if ((r = new RegExp(`^/g/(${SLUG})/post/?$`).exec(p))) return postPage(r[1], env, u.searchParams.has("ok"), req);
