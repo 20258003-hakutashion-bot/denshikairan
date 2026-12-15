@@ -9,7 +9,9 @@ const TYPES = { pdf: "application/pdf", jpg: "image/jpeg", png: "image/png", doc
 const LABEL = { pdf: "PDF", jpg: "写真", png: "写真", doc: "Word", docx: "Word" };
 const SLUG = "[a-z0-9-]{2,30}";
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const json = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json; charset=utf-8" } });
+// 画面に付ける、ブラウザへの指示: 他のサイトに埋め込まない / 種類を勝手に推測しない / 外のサイトへ元のURLを渡さない
+const SECURE = { "x-frame-options": "DENY", "content-security-policy": "frame-ancestors 'none'", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
+const json = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json; charset=utf-8", "x-content-type-options": "nosniff" } });
 const sha = async s => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))].map(b => b.toString(16).padStart(2, "0")).join("");
 const jst = () => new Date(Date.now() + 9 * 36e5);
 const today = () => { const d = jst(); return `${d.getUTCFullYear()}年${d.getUTCMonth() + 1}月${d.getUTCDate()}日`; };
@@ -48,7 +50,7 @@ button.back{display:block;width:auto;background:none;color:var(--g);font-size:22
 @media(prefers-color-scheme:dark){.unread{background:#3A2323;border-color:#6B3B3B;color:#F2F2F2}}`;
 
 const page = (title, body, script = "", headExtra = "") => new Response(`<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/png" href="/icon.png"><link rel="apple-touch-icon" href="/icon.png">${headExtra}<title>${esc(title)}</title><style>${CSS}</style></head><body><main>${body}</main>${script ? `<script>${script}</script>` : ""}</body></html>`,
-  { headers: { "content-type": "text/html; charset=utf-8" } });
+  { headers: { "content-type": "text/html; charset=utf-8", ...SECURE } });
 const notFound = () => page("見つかりません", `<h1>見つかりません</h1><div class="c">アドレスが違うようです。</div>`);
 
 function detect(b) {
@@ -104,6 +106,7 @@ async function sendWebPush(sub, payload, env) {
 
   const res = await fetch(sub.endpoint, {
     method: "POST",
+    redirect: "manual",
     headers: {
       "TTL": "86400",
       "Content-Encoding": "aes128gcm",
@@ -161,6 +164,18 @@ const needLogin = () => json({ ok: false, message: "ログインし直してく�
 // 数万人に一斉送信しても、1回の処理の上限(外部通信の回数・時間)に当たらない。Queue をつないでいないときは、その場で順番に送る。
 // 大グループの投稿で、同じスマホが「大グループ」と「小グループ」の両方に登録していても、1回だけ送る。
 const PUSH_CHUNK = 200;
+// 通知の送り先は、ブラウザ各社の「決まった配信サービス」だけ許可する(それ以外は、このサーバーから通信しない)
+const PUSH_HOSTS = [/^fcm\.googleapis\.com$/, /(^|\.)push\.services\.mozilla\.com$/, /(^|\.)web\.push\.apple\.com$/, /(^|\.)notify\.windows\.com$/];
+const okEndpoint = e => { try { const u = new URL(e); return u.protocol === "https:" && !u.username && !u.password && String(e).length < 600 && PUSH_HOSTS.some(r => r.test(u.hostname)); } catch (x) { return false; } };
+const okKey = (v, a, b) => typeof v === "string" && v.length >= a && v.length <= b && /^[A-Za-z0-9_\-+\/=]+$/.test(v);
+const SUB_CAP_SMALL = 3000, SUB_CAP_BIG = 10000; // 1グループの通知登録の上限
+const SUB_RATE = 300;                            // 同じ接続元からの新規登録: 1時間あたりの上限(公民館のWi-Fiなどで、まとめて登録しても足りる数)
+async function rateOk(env, key, limit) {
+  const d = await db(env), win = Math.floor(Date.now() / 36e5);
+  const r = await d.prepare("INSERT INTO rate (k, n, win) VALUES (?, 1, ?) ON CONFLICT (k) DO UPDATE SET n = CASE WHEN win = excluded.win THEN n + 1 ELSE 1 END, win = excluded.win RETURNING n").bind(key, win).all();
+  if (Math.random() < 0.02) await d.prepare("DELETE FROM rate WHERE win < ?").bind(win - 2).run();
+  return r.results[0].n <= limit;
+}
 async function enqueuePush(env, ctx, { slug, kids, title, body }) {
   const d = await db(env);
   const targets = [slug, ...kids.map(k => k.s)].slice(0, 90);
@@ -185,8 +200,8 @@ async function pushChunk(env, m) {
     + (ex.length ? " AND NOT EXISTS (SELECT 1 FROM push_subs k WHERE k.endpoint = push_subs.endpoint AND k.slug IN (" + ex.map(() => "?").join(",") + "))" : "");
   const rows = (await d.prepare(sql).bind(m.s, m.lo, ...(m.hi !== null ? [m.hi] : []), ...ex).all()).results;
   const payload = JSON.stringify({ title: m.t, body: m.b, url: m.u });
-  const dead = [];
-  for (const part of chunk(rows, 10)) {
+  const dead = rows.filter(x => !okEndpoint(x.endpoint)).map(x => x.endpoint);
+  for (const part of chunk(rows.filter(x => okEndpoint(x.endpoint)), 10)) {
     const res = await Promise.all(part.map(x => sendWebPush({ endpoint: x.endpoint, keys: { p256dh: x.p256dh, auth: x.auth } }, payload, env).catch(() => true)));
     part.forEach((x, i) => { if (!res[i]) dead.push(x.endpoint); });
   }
@@ -207,7 +222,8 @@ async function db(env) {
       env.DB.prepare("CREATE TABLE IF NOT EXISTS reads (owner TEXT NOT NULL, post TEXT NOT NULL, viewer TEXT NOT NULL, uid TEXT NOT NULL, name TEXT NOT NULL, at TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (owner, post, viewer, uid))"),
       env.DB.prepare("CREATE INDEX IF NOT EXISTS reads_by_uid ON reads (viewer, uid)"),
       env.DB.prepare("CREATE TABLE IF NOT EXISTS push_subs (slug TEXT NOT NULL, endpoint TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (slug, endpoint))"),
-      env.DB.prepare("CREATE INDEX IF NOT EXISTS push_by_endpoint ON push_subs (endpoint)")
+      env.DB.prepare("CREATE INDEX IF NOT EXISTS push_by_endpoint ON push_subs (endpoint)"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS rate (k TEXT PRIMARY KEY, n INTEGER NOT NULL, win INTEGER NOT NULL)")
     ]);
     DB_READY = true;
   }
@@ -644,8 +660,17 @@ async function apiSub(slug, req, env) {
   const g = await env.FILES.get("g:" + slug, "json");
   if (!g) return json({ ok: false }, 404);
   const sub = await req.json().catch(() => null);
-  if (!sub || !sub.endpoint || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) return json({ ok: false }, 400);
+  const k = sub && sub.keys;
+  if (!sub || !okEndpoint(sub.endpoint) || !k || !okKey(k.p256dh, 80, 100) || !okKey(k.auth, 20, 30)) return json({ ok: false, message: "この端末の通知は登録できません。" }, 400);
   const d = await db(env);
+  const has = await d.prepare("SELECT 1 AS x FROM push_subs WHERE slug = ? AND endpoint = ?").bind(slug, sub.endpoint).all();
+  if (!has.results.length) {
+    // 新しい登録だけ、数と回数を制限する(週1回の自動の再登録=更新は、そのまま通す)
+    const cap = g.p || g.k === "small" ? SUB_CAP_SMALL : SUB_CAP_BIG;
+    const n = (await d.prepare("SELECT COUNT(*) AS n FROM push_subs WHERE slug = ?").bind(slug).all()).results[0].n;
+    if (n >= cap) return json({ ok: false, message: "このグループの通知の登録数が上限です。運営の方に連絡してください。" }, 429);
+    if (!await rateOk(env, "sub:" + ipKey(req), SUB_RATE)) return json({ ok: false, message: "短い時間に登録が集中しています。しばらくしてからもう一度お試しください。" }, 429);
+  }
   await d.prepare("INSERT INTO push_subs (slug, endpoint, p256dh, auth, ts) VALUES (?, ?, ?, ?, ?) ON CONFLICT (slug, endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, ts = excluded.ts")
     .bind(slug, sub.endpoint, sub.keys.p256dh, sub.keys.auth, Date.now()).run();
   return json({ ok: true });
@@ -757,7 +782,7 @@ const newPage = () => page("グループを登録", `<h1>グループを登録</
 <label>グループの名前</label><input id="nm" maxlength="40" placeholder="例: 1条1丁目">
 <label>グループの種類</label><select id="kd" style="width:100%;font:inherit;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 14px"><option value="big">大グループ（地区全体など。ほかの大グループには入りません）</option><option value="small">小グループ（丁目・班など）</option></select>
 <div id="pbox" style="display:none"><label>所属する大グループ(あとから選んでも変えてもOK)</label><select id="pa" style="width:100%;font:inherit;padding:12px;border:2px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);margin:6px 0 14px"><option value="">あとで選ぶ</option></select></div>
-<label>載せる人用の合言葉(半角の小文字英数字4文字以上)</label><input id="pw">
+<label>載せる人用の合言葉(半角の英数字8〜20文字)</label><input id="pw" maxlength="20" autocomplete="off">
 <button id="go" type="button">登録する</button><div id="m"></div></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>`, String.raw`
 const $=i=>document.getElementById(i);
@@ -779,7 +804,8 @@ async function apiNew(req, env) {
   if (!env.ADMIN_PASS || b.admin !== env.ADMIN_PASS) return miss(env, lk, l, "管理用の合言葉");
   if (l) await env.FILES.delete(lk);
   if (!new RegExp(`^${SLUG}$`).test(b.slug || "")) return json({ ok: false, message: "グループIDは半角の小文字英数字とハイフンで、2〜30文字にしてください。" }, 400);
-  if (!b.name || b.name.length > 40 || !b.pw || b.pw.length < 4) return json({ ok: false, message: "名前と、4文字以上の合言葉を入れてください。" }, 400);
+  if (!b.name || b.name.length > 40) return json({ ok: false, message: "名前を40文字までで入れてください。" }, 400);
+  if (!/^[A-Za-z0-9]{8,20}$/.test(String(b.pw || ""))) return json({ ok: false, message: "合言葉は、半角の英数字で8〜20文字にしてください。" }, 400);
   // 小グループとして登録する場合: つなげられない指定(自分自身・小グループ・小グループを持つグループ)はエラーにせず「選ばない」扱いにする
   // 大グループがまだ無くてもOK。あとから「載せる画面」で選べる
   const hasKids = (await groupList(env)).some(x => x.p === b.slug);
@@ -803,7 +829,7 @@ async function apiNew(req, env) {
 // 1回に書き込める件数。KVへの書き込みは1件ごとに外部アクセス1回と数えられ、無料プランは1リクエストあたり50回まで。
 // (1件=1回 + 一覧の読み書きなど約6回) なので、無料プランでは40件が上限。有料(Pro)にしたら 200 くらいまで上げてよい。
 // ※ 画面側(bulkPage 内の CH)も同じ値にそろえること
-const BULK_MAX = 40, BULK_DRY = 300, PW_LEN = 6;
+const BULK_MAX = 40, BULK_DRY = 300, PW_LEN = 10;
 const PW_CHARS = "abcdefghjkmnpqrstuvwxyz23456789"; // 間違えやすい i l o 0 1 は使わない
 const KINDS = { "": "", "大": "big", "大グループ": "big", big: "big", "小": "small", "小グループ": "small", small: "small" };
 const nf = s => String(s ?? "").normalize("NFKC").trim();
@@ -822,7 +848,7 @@ function bulkPlan(rows, gl) {
     if (have.has(o.slug)) return { ...o, st: "exists", msg: "すでに登録されているので、飛ばします。" };
     if (!o.name || o.name.length > 40) return { ...o, st: "error", msg: "名前は1〜40文字にしてください。" };
     if (kd === undefined) return { ...o, st: "error", msg: "種類は「大」か「小」を入れるか、空欄にしてください。" };
-    if (o.pw && !/^[a-z0-9]{4,30}$/.test(o.pw)) return { ...o, st: "error", msg: "合言葉は半角の英数字で、4〜30文字にしてください。(空欄なら自動で作ります)" };
+    if (o.pw && !/^[a-z0-9]{8,20}$/.test(o.pw)) return { ...o, st: "error", msg: "合言葉は半角の英数字で、8〜20文字にしてください。(空欄なら自動で作ります)" };
     return { ...o, k: kd };
   });
   const news = out.filter(o => o.st === "new"), bySlug = new Map(news.map(o => [o.slug, o]));
@@ -913,7 +939,7 @@ r.id=mk("input",{maxLength:30,value:cleanId(v.slug),placeholder:"例: kikusui"})
 r.nm=mk("input",{maxLength:40,value:v.name||"",placeholder:"例: 菊水地区"});td().append(r.nm);
 r.kd=mk("select");[["small","小グループ"],["big","大グループ"]].forEach(a=>r.kd.append(new Option(a[1],a[0])));r.kd.value=v.kind==="big"?"big":"small";td().append(r.kd);
 r.pa=mk("select");td().append(r.pa);
-r.pw=mk("input",{maxLength:30,value:clean(v.pw),placeholder:"空欄なら自動"});r.pw.setAttribute("inputmode","latin");r.pw.setAttribute("autocapitalize","off");r.pw.autocomplete="off";td().append(r.pw);
+r.pw=mk("input",{maxLength:20,value:clean(v.pw),placeholder:"空欄なら自動"});r.pw.setAttribute("inputmode","latin");r.pw.setAttribute("autocapitalize","off");r.pw.autocomplete="off";td().append(r.pw);
 r.st=td();r.st.className="st";
 const x=mk("button",{type:"button",textContent:"×",title:"この行を消す",className:"r sm"});x.style.cssText="margin:0;padding:6px 12px;font-size:20px";x.onclick=()=>{tr.remove();ensure();num();rebuild();changed()};td().append(x);
 const fix=(el,f)=>{const c=f(el.value);if(c!==el.value)el.value=c};
@@ -1014,32 +1040,35 @@ export default {
     const u = new URL(req.url), p = u.pathname, post = req.method === "POST";
     try {
       let r;
-      if (p === "/") return home();
-      if (p === "/api/groups") return apiGroups(u, env);
-      if (p === "/api/bigs") return apiBigs(env);
-      if (p === "/icon.png" || p === "/favicon.ico") return icon();
-      if (p === "/sw.js") return swScript();
-      if (p === "/new") return newPage();
-      if (p === "/new/bulk") return bulkPage();
-      if (p === "/login") return loginPage(u.searchParams.get("g") || "");
-      if (p === "/api/login" && post) return apiLogin(req, env);
-      if (p === "/api/logout" && post) return apiLogout();
-      if (p === "/api/new" && post) return apiNew(req, env);
-      if (p === "/api/new-bulk" && post) return apiBulk(req, env);
-      if ((r = new RegExp(`^/g/(${SLUG})/?$`).exec(p))) return view(r[1], env);
-      if ((r = new RegExp(`^/g/(${SLUG})/manifest\\.json$`).exec(p))) return manifest(r[1], env);
-      if ((r = new RegExp(`^/g/(${SLUG})/post/?$`).exec(p))) return postPage(r[1], env, u.searchParams.has("ok"), req);
-      if (post && (r = new RegExp(`^/api/upload/(${SLUG})$`).exec(p))) return apiUpload(r[1], req, env);
-      if (post && (r = new RegExp(`^/api/post/(${SLUG})$`).exec(p))) return apiPost(r[1], req, env, ctx);
-      if (post && (r = new RegExp(`^/api/del/(${SLUG})$`).exec(p))) return apiDel(r[1], req, env);
-      if (post && (r = new RegExp(`^/api/sub/(${SLUG})$`).exec(p))) return apiSub(r[1], req, env);
-      if (post && (r = new RegExp(`^/api/parent/(${SLUG})$`).exec(p))) return apiParent(r[1], req, env);
-      if (post && (r = new RegExp(`^/api/read/(${SLUG})$`).exec(p))) return apiRead(r[1], req, env);
-      if (!post && (r = new RegExp(`^/api/reads/(${SLUG})$`).exec(p))) return apiReads(r[1], u.searchParams.get("uid") || "", env);
-      if ((r = /^\/f\/([0-9a-f]{32}\.[a-z]+)$/.exec(p))) return file(r[1], env);
+      if (p === "/") return await home();
+      if (p === "/api/groups") return await apiGroups(u, env);
+      if (p === "/api/bigs") return await apiBigs(env);
+      if (p === "/icon.png" || p === "/favicon.ico") return await icon();
+      if (p === "/sw.js") return await swScript();
+      if (p === "/new") return await newPage();
+      if (p === "/new/bulk") return await bulkPage();
+      if (p === "/login") return await loginPage(u.searchParams.get("g") || "");
+      if (p === "/api/login" && post) return await apiLogin(req, env);
+      if (p === "/api/logout" && post) return await apiLogout();
+      if (p === "/api/new" && post) return await apiNew(req, env);
+      if (p === "/api/new-bulk" && post) return await apiBulk(req, env);
+      if ((r = new RegExp(`^/g/(${SLUG})/?$`).exec(p))) return await view(r[1], env);
+      if ((r = new RegExp(`^/g/(${SLUG})/manifest\\.json$`).exec(p))) return await manifest(r[1], env);
+      if ((r = new RegExp(`^/g/(${SLUG})/post/?$`).exec(p))) return await postPage(r[1], env, u.searchParams.has("ok"), req);
+      if (post && (r = new RegExp(`^/api/upload/(${SLUG})$`).exec(p))) return await apiUpload(r[1], req, env);
+      if (post && (r = new RegExp(`^/api/post/(${SLUG})$`).exec(p))) return await apiPost(r[1], req, env, ctx);
+      if (post && (r = new RegExp(`^/api/del/(${SLUG})$`).exec(p))) return await apiDel(r[1], req, env);
+      if (post && (r = new RegExp(`^/api/sub/(${SLUG})$`).exec(p))) return await apiSub(r[1], req, env);
+      if (post && (r = new RegExp(`^/api/parent/(${SLUG})$`).exec(p))) return await apiParent(r[1], req, env);
+      if (post && (r = new RegExp(`^/api/read/(${SLUG})$`).exec(p))) return await apiRead(r[1], req, env);
+      if (!post && (r = new RegExp(`^/api/reads/(${SLUG})$`).exec(p))) return await apiReads(r[1], u.searchParams.get("uid") || "", env);
+      if ((r = /^\/f\/([0-9a-f]{32}\.[a-z]+)$/.exec(p))) return await file(r[1], env);
     } catch (e) {
-      console.error(e);
-      return json({ ok: false, message: "うまくいきませんでした。もう一度ためしてください。" }, 500);
+      console.error(p, e);
+      const detail = String((e && e.message) || e).slice(0, 160);
+      if (p.startsWith("/api/")) return json({ ok: false, message: "うまくいきませんでした。もう一度ためしてください。", detail }, 500);
+      const h = page("うまくいきませんでした", `<h1>うまくいきませんでした</h1><div class="c"><div class="t">しばらくしてから、もう一度ひらいてください。</div><div class="d" style="margin-top:8px">運営の方へ: ${esc(detail)}</div></div>`);
+      return new Response(h.body, { status: 500, headers: h.headers });
     }
     return notFound();
   },
